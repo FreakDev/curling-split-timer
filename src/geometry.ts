@@ -64,7 +64,7 @@ export interface SheetHomography {
 }
 
 /** Résout un système linéaire Ax = b par élimination de Gauss avec pivot partiel. */
-function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+export function solveLinearSystem(A: number[][], b: number[]): number[] | null {
   const n = b.length;
   const M = A.map((row, i) => [...row, b[i]]);
 

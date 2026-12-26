@@ -1,5 +1,5 @@
 import './styles.css';
-import { autoCalibrateFromFrame } from './autoCalibrate';
+import { fuseRingResults, legacyFallback, RING_MIN_CONFIDENCE } from './autoCalibrate';
 import {
   buildSheetHomography,
   createDefaultCalibration,
@@ -11,10 +11,14 @@ import {
   type CalibrationPoints,
   type Point2D,
 } from './geometry';
+import { calibrateFrameRings, RING_CALIBRATION_LONG_SIDE, type RingFrameResult } from './ringCalibration';
 import { SplitTracker, type SplitMeasurement, type StoneDetection } from './tracker';
 
 const STORAGE_KEY = 'cst:calibration:v1';
 const PROCESS_LONG_SIDE = 480;
+/** Auto-calibration : 6 images à ~960 px sur ~2,5 s, analysées hors du fil principal */
+const CALIB_FRAMES = 6;
+const CALIB_INTERVAL_MS = 450;
 
 interface VideoRect {
   x: number;
@@ -52,6 +56,8 @@ const btnToggleCal = document.getElementById('btnToggleCal') as HTMLButtonElemen
 
 const procCanvas = document.createElement('canvas');
 const procCtx = procCanvas.getContext('2d', { willReadFrequently: true })!;
+const calibCanvas = document.createElement('canvas');
+const calibCtx = calibCanvas.getContext('2d', { willReadFrequently: true })!;
 
 const tracker = new SplitTracker();
 let calibration: CalibrationPoints = loadCalibration();
@@ -600,20 +606,112 @@ async function loadVideoFile(file: File): Promise<void> {
   showHint('Vidéo chargée : lancez Auto-calibrer ou déplacez les 4 repères sur la glace.');
 }
 
-function runAutoCalibrate(): void {
-  const frame = captureWorkFrame();
-  if (!frame) {
+/** Image pleine définition réduite à ~960 px de grand côté (jamais agrandie) pour la calibration. */
+function captureCalibFrame(): ImageData | null {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const scale = Math.min(1, RING_CALIBRATION_LONG_SIDE / Math.max(vw, vh));
+  const w = Math.max(64, Math.round(vw * scale));
+  const h = Math.max(64, Math.round(vh * scale));
+  if (calibCanvas.width !== w || calibCanvas.height !== h) {
+    calibCanvas.width = w;
+    calibCanvas.height = h;
+  }
+  calibCtx.drawImage(video, 0, 0, w, h);
+  return calibCtx.getImageData(0, 0, w, h);
+}
+
+let calibWorker: Worker | null | undefined;
+let calibRequestId = 0;
+const calibPending = new Map<number, { frame: ImageData; resolve: (r: RingFrameResult | null) => void }>();
+let calibRunning = false;
+
+function analyzeOnMainThread(frame: ImageData): Promise<RingFrameResult | null> {
+  return new Promise((resolve) => {
+    window.setTimeout(() => {
+      try {
+        resolve(calibrateFrameRings(frame.data, frame.width, frame.height));
+      } catch {
+        resolve(null);
+      }
+    }, 0);
+  });
+}
+
+function getCalibWorker(): Worker | null {
+  if (calibWorker !== undefined) return calibWorker;
+  try {
+    const w = new Worker(new URL('./calibrationWorker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (ev: MessageEvent<{ id: number; result: RingFrameResult | null }>) => {
+      const job = calibPending.get(ev.data.id);
+      if (!job) return;
+      calibPending.delete(ev.data.id);
+      job.resolve(ev.data.result);
+    };
+    w.onerror = () => {
+      // Worker indisponible : on termine les analyses en cours sur le fil principal
+      calibWorker = null;
+      w.terminate();
+      const jobs = [...calibPending.values()];
+      calibPending.clear();
+      jobs.forEach((job) => void analyzeOnMainThread(job.frame).then(job.resolve));
+    };
+    calibWorker = w;
+  } catch {
+    calibWorker = null;
+  }
+  return calibWorker;
+}
+
+function analyzeCalibFrame(frame: ImageData): Promise<RingFrameResult | null> {
+  const worker = getCalibWorker();
+  if (!worker) return analyzeOnMainThread(frame);
+  return new Promise((resolve) => {
+    const id = ++calibRequestId;
+    calibPending.set(id, { frame, resolve });
+    worker.postMessage({ id, data: frame.data.buffer, width: frame.width, height: frame.height });
+  });
+}
+
+/**
+ * Auto-calibration : quelques images sur ~2,5 s, chacune analysée (anneaux, hog line, ligne centrale)
+ * hors du fil principal, puis fusion par médiane. Repli sur l'ancienne détection si la glace n'est pas reconnue.
+ */
+async function runAutoCalibrate(): Promise<void> {
+  if (calibRunning) return;
+  if (!captureWorkFrame()) {
     showHint('Démarrez d’abord la caméra ou chargez une vidéo.');
     return;
   }
-  const result = autoCalibrateFromFrame(frame.data, frame.width, frame.height);
-  calibration = result.points;
-  tracker.setCalibration(calibration);
-  saveCalibration(calibration);
-  editCalibration = true;
-  btnToggleCal.classList.add('active');
-  drawOverlay();
-  showHint(result.message, 4000);
+  calibRunning = true;
+  btnAutoCal.disabled = true;
+  showHint('Calibration en cours : gardez le téléphone immobile…', 4000);
+  try {
+    const jobs: Array<Promise<RingFrameResult | null>> = [];
+    for (let k = 0; k < CALIB_FRAMES; k++) {
+      if (k > 0) await new Promise((r) => window.setTimeout(r, CALIB_INTERVAL_MS));
+      const frame = captureCalibFrame();
+      if (!frame) break;
+      jobs.push(analyzeCalibFrame(frame));
+    }
+    const fused = fuseRingResults(await Promise.all(jobs));
+    let result = fused;
+    if (!result || result.confidence < RING_MIN_CONFIDENCE) {
+      const small = captureWorkFrame();
+      result = legacyFallback(small ? { data: small.data, width: small.width, height: small.height } : undefined);
+    }
+    calibration = result.points;
+    tracker.setCalibration(calibration);
+    saveCalibration(calibration);
+    editCalibration = true;
+    btnToggleCal.classList.add('active');
+    drawOverlay();
+    showHint(result.message, 5000);
+  } finally {
+    calibRunning = false;
+    btnAutoCal.disabled = false;
+  }
 }
 
 function captureBackgroundNow(): void {
@@ -709,7 +807,9 @@ fileInput.addEventListener('change', () => {
   fileInput.value = '';
 });
 
-btnAutoCal.addEventListener('click', runAutoCalibrate);
+btnAutoCal.addEventListener('click', () => {
+  void runAutoCalibrate();
+});
 btnBgCapture.addEventListener('click', captureBackgroundNow);
 
 btnPlayPause.addEventListener('click', () => {

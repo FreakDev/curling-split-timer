@@ -1,14 +1,168 @@
 import {
+  applyHomography,
   buildSheetHomography,
   createDefaultCalibration,
+  SHEET_CONSTANTS,
+  type CalibrationKey,
   type CalibrationPoints,
   type Point2D,
 } from './geometry';
+import { calibrateFrameRings, type RingFrameResult } from './ringCalibration';
 
 export interface AutoCalibrationResult {
   points: CalibrationPoints;
   confidence: number;
   message: string;
+  /** 'rings' : anneaux + lignes sur plusieurs images ; 'legacy' : ancienne détection sur une image */
+  method?: 'rings' | 'legacy';
+  /** Nombre d'images retenues pour la fusion (méthode 'rings') */
+  framesUsed?: number;
+  /** La hog line s'est déplacée entre les images : caméra bougée pendant la capture */
+  cameraMoved?: boolean;
+}
+
+export interface RgbaFrame {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+const ANCHOR_KEYS: CalibrationKey[] = ['backCenter', 'hogCenter', 'houseLeft', 'houseRight'];
+/** Écart de hog line (fraction de la hauteur d'image) au-delà duquel on considère que la caméra a bougé */
+const MOTION_OFFSET_TOL = 0.004;
+const MOTION_ANGLE_TOL = (1 * Math.PI) / 180;
+/** En dessous de cette confiance, la fusion est jugée non fiable et l'ancienne méthode prend le relais */
+export const RING_MIN_CONFIDENCE = 0.35;
+
+function medianNum(values: number[]): number {
+  const a = [...values].sort((x, y) => x - y);
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : 0.5 * (a[m - 1] + a[m]);
+}
+
+/**
+ * Fusionne les calibrations image par image (médiane des repères) :
+ * - détecte un mouvement de caméra (déplacement de la hog line) et ne garde alors que les images
+ *   cohérentes avec la position actuelle (la dernière) ;
+ * - privilégie les images où la ligne centrale a été trouvée ;
+ * - la confiance tient compte de l'accord entre images (dispersion des repères back et hog, en mètres).
+ */
+export function fuseRingResults(results: Array<RingFrameResult | null>): AutoCalibrationResult | null {
+  const ok = results.filter((r): r is RingFrameResult => r !== null);
+  if (ok.length === 0) return null;
+  const angleDiff = (a: number, b: number) => {
+    let d = Math.abs(a - b) % Math.PI;
+    if (d > Math.PI / 2) d = Math.PI - d;
+    return d;
+  };
+  const samePlace = (a: RingFrameResult, b: RingFrameResult) =>
+    Math.abs(a.hogOffset - b.hogOffset) < MOTION_OFFSET_TOL && angleDiff(a.hogAngle, b.hogAngle) < MOTION_ANGLE_TOL;
+  // Positions de caméra : groupes d'images dont la hog line coïncide. Une image isolée est traitée comme
+  // une détection aberrante, pas comme un mouvement ; on garde la position la plus récente vue au moins 2 fois.
+  const groups: RingFrameResult[][] = [];
+  for (const r of ok) {
+    const g = groups.find((gr) => samePlace(gr[0], r));
+    if (g) g.push(r);
+    else groups.push([r]);
+  }
+  const solid = groups.filter((g) => g.length >= 2);
+  const cameraMoved = solid.length >= 2;
+  let still: RingFrameResult[];
+  if (solid.length === 0) still = ok;
+  else {
+    const lastIdx = (g: RingFrameResult[]) => Math.max(...g.map((r) => ok.indexOf(r)));
+    still = solid.reduce((acc, g) => (lastIdx(g) > lastIdx(acc) ? g : acc));
+  }
+  const withCenter = still.filter((r) => r.centerLine);
+  const pool = withCenter.length ? withCenter : still;
+  // images nettement moins bien ajustées que la meilleure (anneau masqué par un joueur...) écartées
+  const bestConf = Math.max(...pool.map((r) => r.confidence));
+  let used = pool.filter((r) => r.confidence >= Math.max(0.4, 0.6 * bestConf));
+  if (used.length === 0) used = pool;
+
+  const points = {} as CalibrationPoints;
+  for (const k of ANCHOR_KEYS) {
+    points[k] = { x: medianNum(used.map((r) => r.points[k].x)), y: medianNum(used.map((r) => r.points[k].y)) };
+  }
+  const hom = buildSheetHomography(points);
+  if (!hom) return null;
+
+  // Accord entre images : écart (m) des repères back et hog de chaque image, vus dans la calibration fusionnée
+  const devs: number[] = [];
+  for (const r of used) {
+    const b = applyHomography(hom.imageToSheet, r.points.backCenter);
+    const h = applyHomography(hom.imageToSheet, r.points.hogCenter);
+    if (!b || !h) continue;
+    devs.push(Math.max(Math.abs(b.y - SHEET_CONSTANTS.Y_BACK_M), Math.abs(h.y - SHEET_CONSTANTS.Y_HOG_M)));
+  }
+  const spread = devs.length ? medianNum(devs) : 0;
+  const agreement = Math.min(1, Math.max(0.3, 1 - (spread - 0.05) / 0.25));
+  let confidence = medianNum(used.map((r) => r.confidence)) * agreement;
+  if (used.length === 1 && results.length > 2) confidence *= 0.7;
+  if (cameraMoved) confidence *= 0.85;
+  confidence = Math.min(0.98, confidence);
+
+  const message = cameraMoved
+    ? `Caméra bougée pendant la calibration : ${used.length} image(s) retenue(s). Gardez le téléphone immobile et vérifiez les repères.`
+    : `Calibration précise (anneaux et lignes, ${used.length} image${used.length > 1 ? 's' : ''}) : vérifiez les repères.`;
+  return { points, confidence, message, method: 'rings', framesUsed: used.length, cameraMoved };
+}
+
+/** Réduction par moyenne de blocs (facteur entier) pour l'ancienne méthode, réglée vers 480 px. */
+export function downscaleRgba(frame: RgbaFrame, targetLongSide = 480): RgbaFrame {
+  const f = Math.max(1, Math.floor(Math.max(frame.width, frame.height) / targetLongSide));
+  if (f === 1) return frame;
+  const w = Math.floor(frame.width / f);
+  const h = Math.floor(frame.height / f);
+  const out = new Uint8ClampedArray(w * h * 4);
+  const src = frame.data;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      for (let c = 0; c < 4; c++) {
+        let s = 0;
+        for (let dy = 0; dy < f; dy++) {
+          const row = ((y * f + dy) * frame.width + x * f) * 4 + c;
+          for (let dx = 0; dx < f; dx++) s += src[row + dx * 4];
+        }
+        out[(y * w + x) * 4 + c] = s / (f * f);
+      }
+    }
+  }
+  return { data: out, width: w, height: h };
+}
+
+/**
+ * Auto-calibration sur plusieurs images (idéalement 5 à 8 images sur 2-3 s, ~960 px de grand côté) :
+ * méthode précise par les anneaux, puis repli sur l'ancienne méthode si la glace n'est pas reconnue.
+ */
+export function autoCalibrateFromFrames(frames: RgbaFrame[], ringResults?: Array<RingFrameResult | null>): AutoCalibrationResult {
+  const results = ringResults ?? frames.map((f) => calibrateFrameRings(f.data, f.width, f.height));
+  const fused = fuseRingResults(results);
+  if (fused && fused.confidence >= RING_MIN_CONFIDENCE) return fused;
+  return legacyFallback(frames[frames.length - 1]);
+}
+
+/** Repli : ancienne détection (une image réduite vers 480 px). */
+export function legacyFallback(frame: RgbaFrame | undefined): AutoCalibrationResult {
+  if (!frame) {
+    return {
+      points: createDefaultCalibration(),
+      confidence: 0,
+      message: 'Glace non reconnue automatiquement : placez les 4 repères manuellement.',
+      method: 'legacy',
+    };
+  }
+  const small = downscaleRgba(frame);
+  const res = autoCalibrateFromFrame(small.data, small.width, small.height);
+  return {
+    ...res,
+    confidence: Math.min(res.confidence, 0.5),
+    message:
+      res.confidence > 0
+        ? 'Anneaux peu visibles : repères approximatifs, ajustez-les du doigt sur la glace.'
+        : res.message,
+    method: 'legacy',
+  };
 }
 
 interface IceAnalysis {
