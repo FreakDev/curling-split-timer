@@ -170,6 +170,134 @@ describe('auto-calibration par les anneaux (glace synthétique)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Orientation quelconque de la caméra : seule hypothèse, la back line est derrière la maison vue depuis la
+// hog line. Vues transformées (miroir = caméra de l'autre côté de la piste, téléphone tourné ou en paysage,
+// vue plus oblique ou plus frontale, maison partiellement visible).
+
+type Pt = { x: number; y: number };
+
+function mul3(a: Mat3, b: Mat3): Mat3 {
+  const o = new Array(9).fill(0) as Mat3;
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) o[i * 3 + j] += a[i * 3 + k] * b[k * 3 + j];
+  return o;
+}
+const apPt = (m: Mat3, p: Pt): Pt => {
+  const [x, y] = ap(m, p.x, p.y);
+  return { x, y };
+};
+/** Rotation d'angle deg autour du point (cx, cy) */
+function rotAbout(deg: number, cx: number, cy: number): Mat3 {
+  const c = Math.cos((deg * Math.PI) / 180);
+  const s = Math.sin((deg * Math.PI) / 180);
+  return [c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0, 0, 1];
+}
+const mirrorX = (W: number): Mat3 => [-1, 0, W - 1, 0, 1, 0, 0, 0, 1];
+/** Quart de tour (portrait W x H -> paysage H x W) */
+const quarterTurn = (H: number): Mat3 => [0, -1, H - 1, 1, 0, 0, 0, 0, 1];
+
+/** Image transformée par l'homographie M (pixels source -> pixels sortie), bilinéaire, hors champ gris. */
+function warpFrame(src: RgbaFrame, M: Mat3, W: number, H: number): RgbaFrame {
+  const inv = invertMat3(M)!;
+  const out = new Uint8ClampedArray(W * H * 4);
+  const sw = src.width;
+  const sh = src.height;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const [u, v] = ap(inv, x, y);
+      const o = (y * W + x) * 4;
+      out[o + 3] = 255;
+      if (!(u >= 0 && v >= 0 && u <= sw - 1 && v <= sh - 1)) {
+        out[o] = out[o + 1] = out[o + 2] = 100;
+        continue;
+      }
+      const x0 = Math.min(sw - 2, Math.floor(u));
+      const y0 = Math.min(sh - 2, Math.floor(v));
+      const fx = u - x0;
+      const fy = v - y0;
+      for (let c = 0; c < 3; c++) {
+        const i = (y0 * sw + x0) * 4 + c;
+        out[o + c] =
+          (src.data[i] * (1 - fx) + src.data[i + 4] * fx) * (1 - fy) +
+          (src.data[i + sw * 4] * (1 - fx) + src.data[i + sw * 4 + 4] * fx) * fy;
+      }
+    }
+  }
+  return { data: out, width: W, height: H };
+}
+
+/**
+ * Erreur indépendante de l'orientation de l'image : les points de vérité terrain (bord arrière de l'anneau de
+ * 12 pieds près de la ligne centrale, axe de la hog line) sont reportés sur la glace par la calibration ;
+ * écarts en cm le long de la piste (même convention de signe que calibrationError).
+ */
+function viewError(points: CalibrationPoints, W: number, H: number, back: Pt, hog: Pt) {
+  const m = computeHomographyMatrix(
+    KEYS.map((k) => SHEET_WORLD_ANCHORS[k]),
+    KEYS.map((k) => ({ x: points[k].x * W - 0.5, y: points[k].y * H - 0.5 })),
+  )!;
+  const mi = invertMat3(m)!;
+  const b = apPt(mi, back);
+  const h = apPt(mi, hog);
+  const eBackCm = -(Math.hypot(b.x, b.y) - R12) * 100;
+  const eHogCm = -(h.y - Y_HOG_M) * 100;
+  return { eBackCm, eHogCm, splitMs: ((eHogCm - eBackCm) / 100 / 2.35) * 1000 };
+}
+
+describe("auto-calibration indépendante de l'orientation de la caméra (glace synthétique)", () => {
+  const W = 540;
+  const H = 960;
+  const base = computeHomographyMatrix(
+    KEYS.map((k) => SHEET_WORLD_ANCHORS[k]),
+    [
+      { x: 0.36 * W, y: 0.415 * H },
+      { x: 0.8 * W, y: 0.56 * H },
+      { x: 0.18 * W, y: 0.435 * H },
+      { x: 0.62 * W, y: 0.428 * H },
+    ],
+  )!;
+  const colors = { ring12: [40, 80, 185], ring4: [200, 40, 45], hog: [200, 40, 45] };
+  // Déplacement rigide de la glace devant la même caméra (vue exacte d'une piste tournée : caméra plus oblique)
+  const sheetTurn = (deg: number): Mat3 => rotAbout(deg, 0, Y_HOG_M / 2);
+  const views: Array<{ name: string; W: number; H: number; img: Mat3; sheet?: Mat3 }> = [
+    { name: "miroir (caméra de l'autre côté de la piste)", W, H, img: mirrorX(W) },
+    { name: 'paysage (téléphone tourné de 90°)', W: H, H: W, img: quarterTurn(H) },
+    { name: 'paysage inversé (-90°)', W: H, H: W, img: mul3(mirrorX(H), mul3(quarterTurn(H), mirrorX(W))) },
+    { name: 'téléphone incliné de +25°', W, H, img: rotAbout(25, W / 2, H / 2) },
+    { name: 'téléphone incliné de -35°', W, H, img: rotAbout(-35, W / 2, H / 2) },
+    { name: 'miroir et incliné de -20°', W, H, img: mul3(rotAbout(-20, W / 2, H / 2), mirrorX(W)) },
+    { name: 'piste vue plus en biais (+15°)', W, H, img: [1, 0, 0, 0, 1, 0, 0, 0, 1], sheet: sheetTurn(15) },
+    { name: 'piste vue plus en biais (-12°)', W, H, img: [1, 0, 0, 0, 1, 0, 0, 0, 1], sheet: sheetTurn(-12) },
+    // zoom x1.7 : la maison sort du cadre d'un côté, le contact back line et le croisement hog/centre restent
+    { name: 'maison partiellement hors champ (zoom)', W, H, img: [1.7, 0, 270 - 1.7 * 313, 0, 1.7, 480 - 1.7 * 468, 0, 0, 1] },
+  ];
+  for (const v of views) {
+    it(`retrouve les 4 repères : ${v.name}`, () => {
+      const s2i = mul3(v.img, v.sheet ? mul3(base, v.sheet) : base);
+      const expected = Object.fromEntries(KEYS.map((k) => [k, apPt(s2i, SHEET_WORLD_ANCHORS[k])])) as Record<CalibrationKey, Pt>;
+      // le contenu minimal est bien visible : contact maison/back line et croisement hog/ligne centrale
+      for (const k of ['backCenter', 'hogCenter'] as const) {
+        expect(expected[k].x).toBeGreaterThan(5);
+        expect(expected[k].x).toBeLessThan(v.W - 5);
+        expect(expected[k].y).toBeGreaterThan(5);
+        expect(expected[k].y).toBeLessThan(v.H - 5);
+      }
+      const frame = renderSheet(v.W, v.H, s2i, colors);
+      const r = calibrateFrameRings(frame.data, v.W, v.H);
+      expect(r).not.toBeNull();
+      expect(r!.centerLine).toBe(true);
+      const got = (k: CalibrationKey): Pt => ({ x: r!.points[k].x * v.W, y: r!.points[k].y * v.H });
+      const dist = (a: Pt, b: Pt) => Math.hypot(a.x - b.x, a.y - b.y);
+      expect(dist(got('backCenter'), expected.backCenter)).toBeLessThan(2);
+      expect(dist(got('hogCenter'), expected.hogCenter)).toBeLessThan(2);
+      // la piste est symétrique : bords gauche/droit de la tee line à une permutation près
+      const swap = dist(got('houseLeft'), expected.houseRight) < dist(got('houseLeft'), expected.houseLeft);
+      expect(dist(got('houseLeft'), swap ? expected.houseRight : expected.houseLeft)).toBeLessThan(2);
+      expect(dist(got('houseRight'), swap ? expected.houseLeft : expected.houseRight)).toBeLessThan(2);
+    }, 20000);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
 // Vidéos réelles 4K (samples/, non versionnés) : vérité terrain mesurée sur l'image 4K (étude de calibration)
 
 const sample = (name: string) => resolve(__dirname, `../samples/${name}.mp4`);
@@ -250,6 +378,65 @@ describe.skipIf(!allSamples)('auto-calibration par les anneaux sur vidéos réel
         const res = autoCalibrateFromFrames(frames);
         expect(res.method).toBe('rings');
         const e = calibrationError(res.points, GT_4K[name], 2160, 3840);
+        report(`${v.label} | ${name} | ${fmt(e)}`);
+        expect(Math.abs(e.eBackCm)).toBeLessThan(v.back);
+        expect(Math.abs(e.eHogCm)).toBeLessThan(2.5);
+        expect(Math.abs(e.splitMs)).toBeLessThan(v.split);
+      }
+    }, 120000);
+  }
+
+  // Orientation quelconque de la caméra : mêmes images vues en miroir (caméra de l'autre côté de la piste),
+  // en paysage, téléphone incliné, caméra pivotée (perspective différente), recadrage serré
+  const gt540 = (name: string) => {
+    const f = (p: Pt): Pt => ({ x: (p.x + 0.5) / 4 - 0.5, y: (p.y + 0.5) / 4 - 0.5 });
+    return { back: f(GT_4K[name].back), hog: f(GT_4K[name].hog) };
+  };
+  /** Rotation pure de la caméra (tangage puis lacet, degrés) : homographie exacte K R K^-1 */
+  const cameraTurn = (pitch: number, yaw: number, f = 800): Mat3 => {
+    const a = (pitch * Math.PI) / 180;
+    const b = (yaw * Math.PI) / 180;
+    const Rx: Mat3 = [1, 0, 0, 0, Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a)];
+    const Ry: Mat3 = [Math.cos(b), 0, Math.sin(b), 0, 1, 0, -Math.sin(b), 0, Math.cos(b)];
+    const K: Mat3 = [f, 0, 269.5, 0, f, 479.5, 0, 0, 1];
+    return mul3(K, mul3(mul3(Ry, Rx), invertMat3(K)!));
+  };
+  const videoViews: Array<{ label: string; W: number; H: number; M: (name: string) => Mat3; back: number; split: number }> = [
+    { label: "miroir (caméra de l'autre côté de la piste)", W: 540, H: 960, M: () => mirrorX(540), back: 8, split: 40 },
+    { label: 'paysage (téléphone tourné de 90°)', W: 960, H: 540, M: () => quarterTurn(960), back: 8, split: 40 },
+    { label: 'téléphone incliné de 20°', W: 540, H: 960, M: () => rotAbout(20, 270, 480), back: 8, split: 40 },
+    { label: 'caméra pivotée (perspective différente)', W: 540, H: 960, M: () => cameraTurn(10, 6), back: 10, split: 50 },
+    {
+      label: 'recadrage serré (maison coupée par le bord)',
+      W: 540,
+      H: 960,
+      M: (name) => {
+        const g = gt540(name);
+        const cx = 0.5 * (g.back.x + g.hog.x);
+        const cy = 0.5 * (g.back.y + g.hog.y);
+        return [1.6, 0, 270 - 1.6 * cx, 0, 1.6, 480 - 1.6 * cy, 0, 0, 1];
+      },
+      back: 10,
+      split: 50,
+    },
+  ];
+  for (const v of videoViews) {
+    it(`reste précise quelle que soit l'orientation : ${v.label}`, () => {
+      for (const name of Object.keys(GT_4K)) {
+        const M = v.M(name);
+        const g = gt540(name);
+        const back = apPt(M, g.back);
+        const hog = apPt(M, g.hog);
+        for (const p of [back, hog]) {
+          expect(p.x).toBeGreaterThan(5);
+          expect(p.x).toBeLessThan(v.W - 5);
+          expect(p.y).toBeGreaterThan(5);
+          expect(p.y).toBeLessThan(v.H - 5);
+        }
+        const frames = framesOf(name).map((f) => warpFrame(f, M, v.W, v.H));
+        const res = autoCalibrateFromFrames(frames);
+        expect(res.method).toBe('rings');
+        const e = viewError(res.points, v.W, v.H, back, hog);
         report(`${v.label} | ${name} | ${fmt(e)}`);
         expect(Math.abs(e.eBackCm)).toBeLessThan(v.back);
         expect(Math.abs(e.eHogCm)).toBeLessThan(2.5);

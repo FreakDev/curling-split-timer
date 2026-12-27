@@ -3,11 +3,16 @@
  *
  * Principe (une image de travail d'environ 960 px de grand côté) :
  * 1. masques couleur (bleu, rouge) ;
- * 2. hog line = plus longue bande colorée fine et rectiligne, centre sous-pixel colonne par colonne ;
+ * 2. hog line = bande fine et rectiligne, dans n'importe quelle direction de l'image (Hough sur 180°, filtres
+ *    de finesse orientés), bordée de glace des deux côtés, centre sous-pixel ;
  * 3. maison = ellipse ajustée de façon robuste sur le bord extérieur de l'anneau de 12 pieds
- *    (tolère un anneau coupé par un joueur ou un balai), puis bords sous-pixel des anneaux 12, 8 et 4 pieds ;
- * 4. ligne centrale = crête sombre et fine reliant le bouton à la hog line ;
- * 5. homographie (8 paramètres) ajustée sur des centaines de points contre la géométrie officielle de la piste
+ *    (tolère un anneau coupé par un joueur, un balai ou le bord de l'image), puis bords sous-pixel des anneaux
+ *    12, 8 et 4 pieds ;
+ * 4. côté éloigné de la caméra déduit de la perspective (décalage des centres des anneaux concentriques) : la
+ *    hog line doit être du côté proche, la back line derrière la maison. Aucune autre hypothèse sur la position
+ *    de la caméra (de l'un ou l'autre côté de la piste, plus ou moins oblique) ni sur l'orientation du téléphone ;
+ * 5. ligne centrale = crête sombre et fine reliant le bouton à la hog line ;
+ * 6. homographie (8 paramètres) ajustée sur des centaines de points contre la géométrie officielle de la piste
  *    (cercles concentriques, hog line, ligne centrale ; jamais la largeur de piste, variable selon les clubs),
  *    avec plusieurs points de départ et une perte robuste aux points aberrants.
  *
@@ -129,6 +134,8 @@ interface WorkImage {
    */
   edgeChannel: (neutral: boolean) => Float32Array;
   gray: Uint8Array;
+  /** tout marquage (écart net à la glace), toutes familles confondues */
+  marking: Uint8Array;
 }
 
 /** Seuil d'écart à la glace (distance RGB) au-delà duquel un pixel est un marquage potentiel. */
@@ -343,12 +350,18 @@ function prepareImage(rgba: Uint8ClampedArray, W: number, H: number): WorkImage 
     chromaF[i] = chroma[i];
     dark[i] = Math.max(0, iceMap[i] - luma[i]);
   }
+  const edgeCache: Array<Float32Array | null> = [null, null];
   return {
     W,
     H,
     masks: masks.filter((m) => m.count >= 200),
-    edgeChannel: (neutral: boolean) => gaussian3(neutral ? dark : chromaF, W, H),
+    edgeChannel: (neutral: boolean) => {
+      const k = neutral ? 1 : 0;
+      if (!edgeCache[k]) edgeCache[k] = gaussian3(neutral ? dark : chromaF, W, H);
+      return edgeCache[k]!;
+    },
     gray,
+    marking,
   };
 }
 
@@ -567,7 +580,97 @@ interface HogLine {
 }
 
 /**
- * Droites candidates par transformée de Hough sur les pixels fins (directions à moins de 53° de l'horizontale) :
+ * Directions de réseau (pas entiers) couvrant 0-180° par pas d'environ 22°, pour les filtres de plage orientés :
+ * chaque chaîne de pixels (x + k a, y + k b) partitionne l'image.
+ */
+const LATTICE_DIRS: Array<[number, number]> = [
+  [1, 0],
+  [2, 1],
+  [1, 1],
+  [1, 2],
+  [0, 1],
+  [-1, 2],
+  [-1, 1],
+  [-2, 1],
+];
+
+/** Direction de réseau la plus proche d'une direction quelconque (au signe près). */
+function nearestLatticeDir(dx: number, dy: number): [number, number] {
+  let best = LATTICE_DIRS[0];
+  let bestC = -1;
+  for (const d of LATTICE_DIRS) {
+    const c = Math.abs(d[0] * dx + d[1] * dy) / Math.hypot(d[0], d[1]);
+    if (c > bestC) {
+      bestC = c;
+      best = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * Filtre de finesse orienté : garde les pixels du masque dont la plage continue, le long d'au moins une des
+ * directions données, ne dépasse pas maxRun pixels. Une ligne fine (quelle que soit son orientation) reste
+ * entière, alors qu'une masse épaisse dans toutes ces directions (joueur, panneau, mur) est écartée.
+ */
+function thinFilter(mask: Uint8Array, W: number, H: number, maxRun: number, dirs: Array<[number, number]>): Uint8Array {
+  const n = W * H;
+  const out = new Uint8Array(n);
+  const fwd = new Int32Array(n);
+  for (const [a, b] of dirs) {
+    // longueur de plage = pixels consécutifs du masque avant (fwd) et après (bwd) chaque pixel le long de (a, b) ;
+    // toutes les directions ont b > 0 ou (b = 0, a > 0) : le prédécesseur précède en ordre de balayage
+    const lim = maxRun / Math.hypot(a, b);
+    const off = b * W + a;
+    for (let y = 0; y < H; y++) {
+      const yp = y - b;
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (!mask[i]) {
+          fwd[i] = 0;
+          continue;
+        }
+        const xp = x - a;
+        fwd[i] = yp >= 0 && xp >= 0 && xp < W ? fwd[i - off] + 1 : 1;
+      }
+    }
+    // passe arrière : la longueur totale de la plage se propage depuis sa fin
+    for (let y = H - 1; y >= 0; y--) {
+      const yn = y + b;
+      for (let x = W - 1; x >= 0; x--) {
+        const i = y * W + x;
+        if (!mask[i]) continue;
+        const xn = x + a;
+        // fwd[i] devient la longueur totale de la plage (valeur du dernier pixel de la plage)
+        if (yn < H && xn >= 0 && xn < W && mask[i + off]) fwd[i] = fwd[i + off];
+        if (fwd[i] <= lim) out[i] = 1;
+      }
+    }
+  }
+  return out;
+}
+
+/** Ordonnées extrêmes d'une droite à l'intérieur de l'image (bornes de calcul). */
+function lineYRange(line: Line, W: number, H: number): [number, number] {
+  const ys: number[] = [];
+  if (Math.abs(line.dx) > 1e-9) {
+    for (const x of [0, W - 1]) {
+      const y = line.py + ((x - line.px) / line.dx) * line.dy;
+      if (y >= 0 && y <= H - 1) ys.push(y);
+    }
+  }
+  if (Math.abs(line.dy) > 1e-9) {
+    for (const y of [0, H - 1]) {
+      const x = line.px + ((y - line.py) / line.dy) * line.dx;
+      if (x >= 0 && x <= W - 1) ys.push(y);
+    }
+  }
+  if (ys.length === 0) return [line.py, line.py];
+  return [Math.min(...ys), Math.max(...ys)];
+}
+
+/**
+ * Droites candidates par transformée de Hough sur les pixels fins (toutes directions) :
  * retrouve une ligne même quand elle touche un tapis, un panneau ou du texte de même contraste.
  * Score = longueur du plus long segment continu porté par la droite.
  */
@@ -575,8 +678,8 @@ function houghLines(xs: number[], ys: number[], W: number, H: number, maxLines: 
   const n = xs.length;
   if (n < 20) return [];
   const minSide = Math.min(W, H);
-  const stride = Math.max(1, Math.ceil(n / 40000));
-  const NA = 107; // -53°..+53° par pas de 1°
+  const stride = Math.max(1, Math.ceil(n / 20000));
+  const NA = 180; // 0..179° par pas de 1° (direction de la droite)
   const RSTEP = 2;
   const rmax = Math.hypot(W, H);
   const NR = Math.ceil((2 * rmax) / RSTEP) + 1;
@@ -584,7 +687,7 @@ function houghLines(xs: number[], ys: number[], W: number, H: number, maxLines: 
   const cs = new Float64Array(NA);
   const sn = new Float64Array(NA);
   for (let a = 0; a < NA; a++) {
-    const ang = ((a - 53) * Math.PI) / 180;
+    const ang = (a * Math.PI) / 180;
     // normale à la direction (cos ang, sin ang)
     cs[a] = -Math.sin(ang);
     sn[a] = Math.cos(ang);
@@ -600,27 +703,40 @@ function houghLines(xs: number[], ys: number[], W: number, H: number, maxLines: 
   const minVotes = (0.15 * minSide) / stride;
   const out: Array<{ score: number; line: Line }> = [];
   const used: Array<[number, number]> = [];
+  // pics par ordre décroissant de votes (un pic dans le voisinage d'un pic déjà retenu est supprimé)
+  const peaks: number[] = [];
+  for (let q = 0; q < acc.length; q++) if (acc[q] > minVotes) peaks.push(q);
+  peaks.sort((p, q) => acc[q] - acc[p] || p - q);
+  let next = 0;
   for (let iter = 0; iter < maxLines * 3 && out.length < maxLines; iter++) {
     let bi = -1;
-    let bv = minVotes;
-    for (let q = 0; q < acc.length; q++) {
-      if (acc[q] > bv) {
-        bv = acc[q];
+    while (next < peaks.length) {
+      const q = peaks[next++];
+      if (acc[q] > 0) {
         bi = q;
+        break;
       }
     }
     if (bi < 0) break;
     const a = Math.floor(bi / NR);
     const rb = bi % NR;
-    // suppression du voisinage du pic
+    // suppression du voisinage du pic (l'angle est circulaire : direction a + 180° = même droite, r opposé)
     for (let da = -3; da <= 3; da++) {
       for (let dr = -6; dr <= 6; dr++) {
-        const aa = a + da;
-        const rr = rb + dr;
-        if (aa >= 0 && aa < NA && rr >= 0 && rr < NR) acc[aa * NR + rr] = 0;
+        let aa = a + da;
+        let rr = rb + dr;
+        if (aa < 0 || aa >= NA) {
+          aa = (aa + NA) % NA;
+          rr = NR - 1 - rr;
+        }
+        if (rr >= 0 && rr < NR) acc[aa * NR + rr] = 0;
       }
     }
-    if (used.some(([ua, ur]) => Math.abs(ua - a) <= 3 && Math.abs(ur - rb) <= 6)) continue;
+    const near = ([ua, ur]: [number, number]) => {
+      const d = Math.abs(ua - a);
+      return d <= 3 ? Math.abs(ur - rb) <= 6 : NA - d <= 3 && Math.abs(NR - 1 - ur - rb) <= 6;
+    };
+    if (used.some(near)) continue;
     used.push([a, rb]);
     const r = rb * RSTEP - rmax;
     const nx = cs[a];
@@ -672,24 +788,24 @@ function houghLines(xs: number[], ys: number[], W: number, H: number, maxLines: 
  * colinéaires (la hog line traverse souvent plusieurs pistes). Plusieurs candidates sont rendues :
  * le choix final se fait avec la maison (cohérence géométrique).
  */
-function detectHogs(fullMask: Uint8Array, W: number, H: number, maxCands = 3): HogLine[] {
-  // Ne garde que les parties fines verticalement : une ligne transversale reste entière, alors qu'une bande
-  // épaisse qui la touche (bord de piste, joueur, panneau) en est détachée.
+function detectHogs(
+  fullMask: Uint8Array,
+  marking: Uint8Array,
+  gray: Uint8Array,
+  W: number,
+  H: number,
+  maxCands = 5,
+): HogLine[] {
+  // Ne garde que les parties fines (dans au moins une direction) : une ligne, quelle que soit son orientation
+  // dans l'image, reste entière, alors qu'une masse épaisse qui la touche (bord de piste, joueur, panneau)
+  // en est détachée.
   const maxRun = Math.max(8, Math.round(0.02 * Math.max(W, H)));
-  const mask = new Uint8Array(W * H);
-  for (let x = 0; x < W; x++) {
-    let y = 0;
-    while (y < H) {
-      if (!fullMask[y * W + x]) {
-        y++;
-        continue;
-      }
-      let y2 = y;
-      while (y2 < H && fullMask[y2 * W + x]) y2++;
-      if (y2 - y <= maxRun) for (let k = y; k < y2; k++) mask[k * W + x] = 1;
-      y = y2;
-    }
-  }
+  const mask = thinFilter(fullMask, W, H, maxRun, [
+    [1, 0],
+    [0, 1],
+    [1, 1],
+    [-1, 1],
+  ]);
   const cc = connectedComponents(mask, W, H);
   const minSide = Math.min(W, H);
   const cands: Array<{ score: number; line: Line }> = [];
@@ -710,7 +826,6 @@ function detectHogs(fullMask: Uint8Array, W: number, H: number, maxCands = 3): H
     const line = fitLineHuber(xs, ys);
     const res = xs.map((x, i) => Math.abs(sideOf(line, x, ys[i])));
     if (percentileOf(res, 90) > Math.max(3, 0.012 * minSide)) continue; // pas assez droit
-    if (Math.abs(line.dx) < 0.6) continue; // trop vertical : pas une ligne transversale
     cands.push({ score: L, line });
   }
   // 2) lignes collées à d'autres marquages : transformée de Hough sur tous les pixels fins
@@ -721,7 +836,7 @@ function detectHogs(fullMask: Uint8Array, W: number, H: number, maxCands = 3): H
     allx.push(i % W);
     ally.push((i / W) | 0);
   }
-  for (const c of houghLines(allx, ally, W, H, 4)) if (Math.abs(c.line.dx) >= 0.6) cands.push(c);
+  for (const c of houghLines(allx, ally, W, H, 6)) cands.push(c);
   cands.sort((a, b) => b.score - a.score);
 
   const scale = Math.max(1, minSide / 540);
@@ -748,29 +863,95 @@ function detectHogs(fullMask: Uint8Array, W: number, H: number, maxCands = 3): H
       }
       line = fitLineHuber(sel.x, sel.y);
     }
-    if (!okLine || Math.abs(line.dx) < 0.6) continue;
+    if (!okLine) continue;
     if (result.some((h) => isSameLine(h.line, line, W, H))) continue;
-    // Points centraux sous-pixel : centroïde vertical par colonne
+    // Points centraux sous-pixel : centroïde transversal par colonne (ligne plutôt horizontale dans l'image)
+    // ou par rangée (ligne plutôt verticale)
     const sel = collect(line, 3 * scale);
+    const byCol = Math.abs(line.dx) >= Math.abs(line.dy);
+    const along = byCol ? sel.x : sel.y;
+    const across = byCol ? sel.y : sel.x;
     const sum = new Map<number, [number, number]>();
-    for (let i = 0; i < sel.x.length; i++) {
-      const e = sum.get(sel.x[i]);
+    for (let i = 0; i < along.length; i++) {
+      const e = sum.get(along[i]);
       if (e) {
-        e[0] += sel.y[i];
+        e[0] += across[i];
         e[1]++;
-      } else sum.set(sel.x[i], [sel.y[i], 1]);
+      } else sum.set(along[i], [across[i], 1]);
     }
     const pts: Pts = { x: [], y: [] };
-    for (const [x, [sy, c]] of sum) {
+    for (const [u, [sv, c]] of sum) {
       if (c >= 2) {
-        pts.x.push(x);
-        pts.y.push(sy / c);
+        pts.x.push(byCol ? u : sv / c);
+        pts.y.push(byCol ? sv / c : u);
       }
     }
     if (pts.x.length < 10) continue;
+    // une ligne peinte a de la glace des deux côtés ; le bord d'une grande zone (bande, mur, panneau) non
+    if (!iceOnBothSides(line, pts, fullMask, marking, gray, W, H, maxRun)) continue;
     result.push({ line, pts, score: cand.score });
   }
   return result;
+}
+
+/**
+ * Vrai si la bande détectée est bordée de glace des deux côtés (sur la majorité de sa longueur) : de part et
+ * d'autre de la bande, au-delà de son épaisseur locale, l'image ne doit pas être un marquage.
+ */
+function iceOnBothSides(
+  line: Line,
+  pts: Pts,
+  band: Uint8Array,
+  marking: Uint8Array,
+  gray: Uint8Array,
+  W: number,
+  H: number,
+  maxRun: number,
+): boolean {
+  const step = Math.max(1, Math.floor(pts.x.length / 80));
+  let n = 0;
+  let edge = 0;
+  const hit = [0, 0];
+  for (let k = 0; k < pts.x.length; k += step) {
+    const x0 = pts.x[k];
+    const y0 = pts.y[k];
+    const ext = [0, 0];
+    for (let sgn = 0; sgn < 2; sgn++) {
+      const s = sgn ? 1 : -1;
+      let t = 1;
+      while (t <= maxRun) {
+        const x = Math.round(x0 + s * t * line.nx);
+        const y = Math.round(y0 + s * t * line.ny);
+        if (x < 0 || y < 0 || x >= W || y >= H || !band[y * W + x]) break;
+        t++;
+      }
+      ext[sgn] = t;
+    }
+    const gap = Math.max(3, 0.5 * (ext[0] + ext[1]));
+    let inside = true;
+    const mk = [false, false];
+    const lum = [0, 0];
+    for (let sgn = 0; sgn < 2; sgn++) {
+      const s = sgn ? 1 : -1;
+      const t = ext[sgn] + gap;
+      const x = Math.round(x0 + s * t * line.nx);
+      const y = Math.round(y0 + s * t * line.ny);
+      if (x < 0 || y < 0 || x >= W || y >= H) {
+        inside = false;
+        break;
+      }
+      mk[sgn] = marking[y * W + x] === 1;
+      lum[sgn] = gray[y * W + x];
+    }
+    if (!inside) continue;
+    n++;
+    if (mk[0]) hit[0]++;
+    if (mk[1]) hit[1]++;
+    // même fond des deux côtés (glace), pas une frontière entre deux zones de luminance différente
+    if (Math.abs(lum[0] - lum[1]) > 40) edge++;
+  }
+  if (n < 10) return true;
+  return hit[0] < 0.6 * n && hit[1] < 0.6 * n && edge < 0.5 * n;
 }
 
 function isSameLine(a: Line, b: Line, W: number, H: number): boolean {
@@ -1136,33 +1317,95 @@ interface HouseCandidate {
   nRing: number;
   /** affinage sous-pixel des bords (coûteux : seulement pour le candidat retenu) */
   refine: () => HouseFit;
+  /** indice de perspective : côté de la maison éloigné de la caméra (repère normalisé), si mesurable */
+  far: { z: [number, number]; n: number } | null;
+}
+
+/**
+ * Indice de perspective, sans hypothèse d'orientation : sous perspective, le centre de l'ellipse image d'un cercle
+ * est décalé vers la caméra d'autant plus que le cercle est grand (décalage relatif ~ R / distance). Le centre
+ * des anneaux intérieurs (8 et 4 pieds) est donc décalé, par rapport à celui de l'anneau de 12 pieds, vers le
+ * côté éloigné de la maison. Retourne ce décalage (repère normalisé de l'anneau de 12 pieds, ramené à un
+ * décalage par unité de (1 - k²)), soit environ (R / distance) x direction « loin ».
+ */
+function farDirection(e12: Ellipse, p: Pts): { z: [number, number]; n: number } | null {
+  const { major, minor } = ellipseFrame(e12);
+  const det = major[0] * minor[1] - major[1] * minor[0];
+  if (Math.abs(det) < 1e-9) return null;
+  const toNorm = (dx: number, dy: number): [number, number] => [
+    (dx * minor[1] - dy * minor[0]) / det,
+    (major[0] * dy - major[1] * dx) / det,
+  ];
+  const fitBand = (lo: number, hi: number, k: number): Ellipse | null => {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < p.x.length; i++) {
+      const r = ellRadius(e12, p.x[i], p.y[i]);
+      if (r >= lo && r <= hi) {
+        xs.push(p.x[i]);
+        ys.push(p.y[i]);
+      }
+    }
+    if (xs.length < 30) return null;
+    const f = fitEllipseRobust(xs, ys, 0.04, 7);
+    if (!f) return null;
+    let nin = 0;
+    for (let i = 0; i < f.inl.length; i++) nin += f.inl[i];
+    if (nin < 25 || nin < 0.5 * xs.length) return null;
+    const ra = f.e.a / e12.a;
+    const rb = f.e.b / e12.b;
+    if (ra < 0.8 * k || ra > 1.25 * k || rb < 0.7 * k || rb > 1.4 * k) return null;
+    return f.e;
+  };
+  // centres des anneaux de rayon relatif k : c(k) = c0 + k² v (v : vers la caméra) ; estimations par paires
+  const rings: Array<{ k: number; e: Ellipse }> = [];
+  for (const [lo, hi, k] of [
+    [0.88, 1.12, 1],
+    [0.5, 0.85, R8 / R12],
+    [0.15, 0.5, R4 / R12],
+  ]) {
+    const e = fitBand(lo, hi, k);
+    if (e) rings.push({ k, e });
+  }
+  const est: Array<[number, number]> = [];
+  for (let i = 0; i < rings.length; i++) {
+    for (let j = i + 1; j < rings.length; j++) {
+      const g = rings[i].k ** 2 - rings[j].k ** 2;
+      const z = toNorm(rings[j].e.cx - rings[i].e.cx, rings[j].e.cy - rings[i].e.cy);
+      est.push([z[0] / g, z[1] / g]);
+    }
+  }
+  if (est.length === 0) return null;
+  // estimations discordantes (anneau masqué par un joueur, mal ajusté) : pas d'indice fiable
+  for (let i = 0; i < est.length; i++) {
+    for (let j = i + 1; j < est.length; j++) {
+      const ni = Math.hypot(est[i][0], est[i][1]);
+      const nj = Math.hypot(est[j][0], est[j][1]);
+      if (est[i][0] * est[j][0] + est[i][1] * est[j][1] < 0.5 * ni * nj) return null;
+    }
+  }
+  // moyenne pondérée : les paires impliquant l'anneau de 12 pieds (plus grand écart) d'abord
+  let zx = 0;
+  let zy = 0;
+  for (const e of est) {
+    zx += e[0];
+    zy += e[1];
+  }
+  return { z: [zx / est.length, zy / est.length], n: rings.length - 1 };
 }
 
 /**
  * Maisons candidates d'une famille de marquages : ellipses nettes ajustées sur le bord extérieur des composantes
  * (indépendamment de la hog line ; la cohérence avec elle est vérifiée ensuite).
  */
-function detectHouses(img: WorkImage, mk: MarkingMask, maxCands = 4): HouseCandidate[] {
+function detectHouses(img: WorkImage, mk: MarkingMask, maxCands = 4, runDir?: [number, number]): HouseCandidate[] {
   const m = mk.mask;
   const { W, H } = img;
-  // Marquages neutres : on détache l'anneau des grandes masses sombres verticales (murs, joueurs, tapis)
+  // Marquages neutres : on détache l'anneau des grandes masses sombres (murs, joueurs, tapis), allongées
+  // perpendiculairement à la glace : plages mesurées le long de la normale de la hog line candidate
   let mc = m;
   if (mk.neutral) {
-    const maxRun = Math.round(0.06 * Math.max(W, H));
-    mc = new Uint8Array(W * H);
-    for (let x = 0; x < W; x++) {
-      let y = 0;
-      while (y < H) {
-        if (!m[y * W + x]) {
-          y++;
-          continue;
-        }
-        let y2 = y;
-        while (y2 < H && m[y2 * W + x]) y2++;
-        if (y2 - y <= maxRun) for (let k = y; k < y2; k++) mc[k * W + x] = 1;
-        y = y2;
-      }
-    }
+    mc = thinFilter(m, W, H, Math.round(0.06 * Math.max(W, H)), [runDir ?? [0, 1]]);
   }
   const cc = connectedComponents(mc, W, H);
   if (cc.n === 0) return [];
@@ -1188,7 +1431,8 @@ function detectHouses(img: WorkImage, mk: MarkingMask, maxCands = 4): HouseCandi
     const fit = fitEllipseRobust(outer.x, outer.y, 0.05);
     if (!fit) continue;
     const { e, inl } = fit;
-    if (!(e.b / e.a > 0.06 && e.b / e.a < 0.75) || 2 * e.a > 1.6 * W) continue;
+    // ellipse ni dégénérée ni presque ronde (vue oblique), de taille compatible avec l'image (maison partielle admise)
+    if (!(e.b / e.a > 0.06 && e.b / e.a < 0.9) || 2 * e.a > 2 * Math.max(W, H)) continue;
     let nin = 0;
     const bins = new Set<number>();
     for (let i = 0; i < inl.length; i++) {
@@ -1202,11 +1446,38 @@ function detectHouses(img: WorkImage, mk: MarkingMask, maxCands = 4): HouseCandi
     if (angCov < 0.35) continue; // le contour doit faire le tour de l'ellipse (pas une bande droite)
     // Plusieurs maisons visibles : on privilégie la plus grande et la plus proche du centre de l'image
     // (la qualité géométrique prime : une masse sombre quelconque peut être plus grande que l'anneau)
-    const score = cc.area[l] * frac ** 3 * angCov ** 2 * (1 - 0.3 * Math.abs(e.cx / W - 0.5));
-    found.push({ score, e, frac, angCov });
+    const score = cc.area[l] * frac ** 3 * angCov ** 2 * (1 - 0.3 * Math.min(0.5, Math.hypot(e.cx / W - 0.5, e.cy / H - 0.5)));
+    // anneau de 4 pieds pris pour la maison (anneau de 12 pieds coupé par un joueur) : entouré d'un anneau de
+    // glace (8 pieds) puis de la bande de 12 pieds de même couleur, entre 2 et 3 fois son rayon -> la maison est
+    // l'ellipse 3 fois plus grande (marquages colorés seulement : les marquages sombres incluent tout le décor)
+    const fourFoot =
+      !mk.neutral && annulusCoverage(m, W, H, e, 1.25, 1.75) < 0.25 && annulusCoverage(m, W, H, e, 2.15, 2.85) > 0.5;
+    const e12 = fourFoot ? { ...e, a: e.a * (R12 / R4), b: e.b * (R12 / R4) } : e;
+    found.push({ score, e: e12, frac, angCov });
   }
   found.sort((p, q) => q.score - p.score);
   return found.slice(0, maxCands).map(({ e, frac, angCov }) => houseCandidate(img, mk, m, e, frac, angCov));
+}
+
+/** Fraction (parmi les points dans l'image) d'un anneau elliptique concentrique [r0, r1] couverte par le masque. */
+function annulusCoverage(m: Uint8Array, W: number, H: number, e: Ellipse, r0: number, r1: number): number {
+  const c = Math.cos(e.t);
+  const s = Math.sin(e.t);
+  let n = 0;
+  let hit = 0;
+  for (let k = 0; k < 72; k++) {
+    const th = (k * Math.PI) / 36;
+    for (const r of [r0, 0.5 * (r0 + r1), r1]) {
+      const u = r * e.a * Math.cos(th);
+      const v = r * e.b * Math.sin(th);
+      const x = Math.round(e.cx + u * c - v * s);
+      const y = Math.round(e.cy + u * s + v * c);
+      if (x < 0 || y < 0 || x >= W || y >= H) continue;
+      n++;
+      if (m[y * W + x]) hit++;
+    }
+  }
+  return n >= 30 ? hit / n : 0;
 }
 
 function houseCandidate(
@@ -1255,6 +1526,7 @@ function houseCandidate(
     frac,
     angCov,
     nRing,
+    far: farDirection(e12, raw),
     refine: () => {
       const allc = subpixelEdges(img, raw, m, mk.neutral);
       return { e12, groups: group(allc), allc };
@@ -1397,7 +1669,7 @@ function detectCenterLine(
     const dx = cx - bx;
     const dy = cy - by;
     const L = Math.hypot(dx, dy);
-    if (L < 0.05 * H) continue;
+    if (L < 0.05 * Math.max(W, H)) continue;
     const nx = -dy / L;
     const ny = dx / L;
     let ok = 0;
@@ -1676,22 +1948,41 @@ function ellipseFrame(e: Ellipse) {
   };
 }
 
-/** Homographies de départ : centre de la hog line inconnu, on balaie sa position le long de la ligne. */
+/**
+ * Repère normalisé de l'ellipse (cercle unité, approximation affine de la maison) et position de la hog line
+ * dans ce repère : unit = direction (unitaire) du centre vers la ligne, dist = distance en rayons.
+ * Aucune hypothèse sur l'orientation de l'image : l'axe de la piste est la direction conjuguée de la hog line.
+ */
+function hogInEllipseFrame(e: Ellipse, line: Line) {
+  const { c, major, minor } = ellipseFrame(e);
+  // point z du cercle unité -> image : c + z0 * major + z1 * minor
+  const toImg = (z0: number, z1: number) => ({ x: c[0] + z0 * major[0] + z1 * minor[0], y: c[1] + z0 * major[1] + z1 * minor[1] });
+  // droite n . (x - p) = 0  ->  (M^T n) . z = n . (p - c)
+  const m0 = major[0] * line.nx + major[1] * line.ny;
+  const m1 = minor[0] * line.nx + minor[1] * line.ny;
+  const mn = Math.hypot(m0, m1) || 1e-12;
+  const off = (line.nx * (line.px - c[0]) + line.ny * (line.py - c[1])) / mn;
+  const sg = off >= 0 ? 1 : -1;
+  return { toImg, unit: [(sg * m0) / mn, (sg * m1) / mn] as [number, number], dist: Math.abs(off) };
+}
+
+/**
+ * Homographies de départ. Back = bord de la maison opposé à la hog line le long de l'axe de la piste
+ * (seule hypothèse : la back line est derrière la maison vue depuis la hog line), bords de la tee line =
+ * diamètre conjugué. Centre de la hog line : pied de la perpendiculaire (repère normalisé), ou croisement
+ * avec la ligne centrale, plus un balayage le long de la ligne.
+ */
 function initCandidates(house: HouseFit, hog: HogLine, W: number, H: number, cross?: [number, number]): Mat3[] {
-  const { c, major, minor } = ellipseFrame(house.e12);
-  const p1 = { x: c[0] - major[0], y: c[1] - major[1] };
-  const p2 = { x: c[0] + major[0], y: c[1] + major[1] };
-  const [left, right] = p1.x <= p2.x ? [p1, p2] : [p2, p1];
-  const b1 = { x: c[0] - minor[0], y: c[1] - minor[1] };
-  const b2 = { x: c[0] + minor[0], y: c[1] + minor[1] };
-  const back = b1.y < b2.y ? b1 : b2;
+  const { toImg, unit, dist } = hogInEllipseFrame(house.e12, hog.line);
+  const back = toImg(-unit[0], -unit[1]);
+  const left = toImg(-unit[1], unit[0]);
+  const right = toImg(unit[1], -unit[0]);
+  const foot = toImg(dist * unit[0], dist * unit[1]);
   const src = KEYS.map((k) => SHEET_WORLD_ANCHORS[k]);
-  const { dx, dy, px, py } = hog.line;
-  const tf = (c[0] - px) * dx + (c[1] - py) * dy;
-  const foot = { x: px + tf * dx, y: py + tf * dy };
+  const { dx, dy } = hog.line;
   const out: Mat3[] = [];
   const span = 1.5 * Math.max(W, H);
-  const ts = cross ? [0] : Array.from({ length: 17 }, (_, i) => -span + (2 * span * i) / 16);
+  const ts = cross ? [0] : [0, ...Array.from({ length: 17 }, (_, i) => -span + (2 * span * i) / 16)];
   for (const t of ts) {
     const hogc = cross ? { x: cross[0], y: cross[1] } : { x: foot.x + t * dx, y: foot.y + t * dy };
     const Hm = computeHomographyMatrix(src, [back, hogc, left, right]);
@@ -1712,7 +2003,7 @@ export function calibrateFrameRings(rgba: Uint8ClampedArray, W: number, H: numbe
   // Hog lines candidates dans chaque famille de marquages (doublons colinéaires écartés)
   const hogs: HogLine[] = [];
   for (const m of img.masks) {
-    for (const hog of detectHogs(m.mask, W, H)) {
+    for (const hog of detectHogs(m.mask, img.marking, img.gray, W, H)) {
       const k = hogs.findIndex((h) => isSameLine(h.line, hog.line, W, H));
       if (k < 0) hogs.push(hog);
       else if (hog.pts.x.length > hogs[k].pts.x.length) hogs[k] = hog;
@@ -1721,24 +2012,55 @@ export function calibrateFrameRings(rgba: Uint8ClampedArray, W: number, H: numbe
   hogs.sort((a, b) => b.score - a.score);
 
   // Couples (hog line, maison) : cohérence géométrique = ellipse nette (contour majoritairement inlier,
-  // sur tout le tour). Les marquages neutres (sombres) regroupent aussi joueurs, ombres et décors :
-  // ils ne sont examinés que si aucun anneau coloré net n'a été trouvé, et pénalisés.
+  // sur tout le tour) et ligne qui passe nettement à l'écart de la maison (une ligne qui la coupe ou la frôle
+  // est une ligne centrale, une tee line ou une back line). Aucune hypothèse sur l'orientation de l'image :
+  // la hog line peut être dans n'importe quelle direction, de n'importe quel côté de la maison.
+  // Les marquages neutres (sombres) regroupent aussi joueurs, ombres et décors : ils ne sont examinés que si
+  // aucun anneau coloré net n'a été trouvé, et pénalisés.
   type Pair = { score: number; hog: HogLine; house: HouseCandidate; label: string };
   const pairs: Pair[] = [];
-  const cosTol = Math.cos((25 * Math.PI) / 180);
+  const topHogs = hogs.slice(0, 12);
+  // filtre des maisons neutres : plages mesurées le long de la normale des meilleures hog lines candidates
+  const runDirs: Array<[number, number]> = [];
+  for (const h of topHogs) {
+    const d = nearestLatticeDir(h.line.nx, h.line.ny);
+    if (!runDirs.some((r) => r[0] === d[0] && r[1] === d[1])) runDirs.push(d);
+    if (runDirs.length >= 2) break;
+  }
   const evalMasks = (masks: MarkingMask[]) => {
     for (const m of masks) {
-      const houses = detectHouses(img, m);
-      for (const hog of hogs.slice(0, 8)) {
-        // côté "maison" = côté de la hog line opposé au bas de l'image
-        const signBottom = Math.sign(sideOf(hog.line, W / 2, H - 1)) || 1;
+      const houses: HouseCandidate[] = [];
+      for (const d of m.neutral && runDirs.length ? runDirs : [undefined]) {
+        for (const h of detectHouses(img, m, 4, d)) {
+          const same = (o: HouseCandidate) =>
+            Math.hypot(o.e12.cx - h.e12.cx, o.e12.cy - h.e12.cy) < 0.25 * o.e12.a &&
+            Math.abs(o.e12.a - h.e12.a) < 0.25 * o.e12.a;
+          if (!houses.some(same)) houses.push(h);
+        }
+      }
+      for (const hog of topHogs) {
         for (const house of houses) {
-          const e = house.e12;
-          // grand axe parallèle à la hog line, maison entièrement au-delà de la hog line
-          if (Math.abs(Math.cos(e.t) * hog.line.dx + Math.sin(e.t) * hog.line.dy) < cosTol) continue;
-          if (sideOf(hog.line, e.cx, e.cy) * signBottom > -1.2 * e.b - 3) continue;
+          const hf = hogInEllipseFrame(house.e12, hog.line);
+          if (hf.dist < 2.5) continue;
+          // la hog line est du côté de la maison proche de la caméra (la back line est derrière la maison) :
+          // ligne nettement du côté éloigné écartée ; ligne presque perpendiculaire à la direction de visée
+          // (vue très oblique, indice indécis) gardée mais moins crédible
+          let side = 1;
+          if (house.far) {
+            const zn = Math.hypot(house.far.z[0], house.far.z[1]);
+            const c = (house.far.z[0] * hf.unit[0] + house.far.z[1] * hf.unit[1]) / Math.max(zn, 1e-9);
+            if (zn >= 0.04) {
+              if (c > 0.1) continue;
+              side = 0.5 + 0.5 * Math.min(1, -c / 0.5);
+            }
+          }
+          // anneaux intérieurs concentriques non retrouvés (logo, tache...) : candidat moins crédible
           const score =
-            (house.nRing + hog.pts.x.length) * house.frac ** 3 * house.angCov ** 2 * (m.neutral ? 0.35 : 1);
+            (house.nRing + hog.pts.x.length) *
+            house.frac ** 3 *
+            house.angCov ** 2 *
+            (m.neutral ? 0.35 : 1) *
+            (house.far ? side : 0.4);
           pairs.push({ score, hog, house, label: m.label });
         }
       }
@@ -1753,70 +2075,74 @@ export function calibrateFrameRings(rgba: Uint8ClampedArray, W: number, H: numbe
   // à sa hog line par une ligne centrale visible ; sinon la meilleure.
   const options: Pair[] = [pairs[0]];
   for (const p of pairs.slice(1)) {
-    if (options.length >= 3 || p.score < 0.5 * pairs[0].score) break;
+    if (options.length >= 4 || p.score < 0.3 * pairs[0].score) break;
     if (options.some((o) => Math.hypot(o.house.e12.cx - p.house.e12.cx, o.house.e12.cy - p.house.e12.cy) < 0.5 * o.house.e12.a))
       continue;
     options.push(p);
   }
-  const sc0 = Math.max(W, H) / 960;
   let yTop = Infinity;
   let yBot = -Infinity;
   for (const o of options) {
-    const hl = o.hog.line;
-    const hogYs = [0, W - 1].map((x) => (Math.abs(hl.dx) > 1e-6 ? hl.py + ((x - hl.px) / hl.dx) * hl.dy : hl.py));
-    yTop = Math.min(yTop, o.house.e12.cy, ...hogYs);
-    yBot = Math.max(yBot, o.house.e12.cy, ...hogYs);
+    const [ya, yb] = lineYRange(o.hog.line, W, H);
+    yTop = Math.min(yTop, o.house.e12.cy - o.house.e12.a, ya);
+    yBot = Math.max(yBot, o.house.e12.cy + o.house.e12.a, yb);
   }
-  const bh = blackHat(img.gray, W, H, yTop - 4, yBot + 4);
+  const bh = blackHat(img.gray, W, H, Math.max(0, yTop - 4), Math.min(H, yBot + 4));
+  const sc = Math.max(W, H) / 960;
+
+  type Solution = { Hm: Mat3; confidence: number; centerLine: boolean; pair: Pair };
+  const solve = (o: Pair, cl: ReturnType<typeof detectCenterLine>): Solution | null => {
+    const hog = o.hog;
+    const house = o.house.refine();
+    const F = new HomographyFitter(house.groups, hog.pts, sc);
+    if (F.groups.length === 0) return null;
+    // Multi-départ sur un sous-échantillon, puis ajustement complet du meilleur
+    const multiStart = (cands: Mat3[]): Mat3 | null => {
+      let bestFit: { H: Mat3; cost: number } | null = null;
+      for (const H0 of cands) {
+        const f = F.fit(H0, 15, 60);
+        if (Number.isFinite(f.cost) && (!bestFit || f.cost < bestFit.cost)) bestFit = f;
+      }
+      return bestFit ? F.fit(bestFit.H, 100).H : null;
+    };
+    let Hm = multiStart(initCandidates(house, hog, W, H));
+    if (!Hm) return null;
+    for (const gate of [3, 2, 1.5]) {
+      F.reassign(Hm, gate * sc, house.allc);
+      if (F.groups.length === 0) return null;
+      Hm = F.fit(Hm, 100).H;
+    }
+    let centerLine = false;
+    if (cl) {
+      F.lines = [{ pts: cl.pts, axis: 0, val: 0, name: 'center' }];
+      centerLine = true;
+      const H2 = multiStart([...initCandidates(house, hog, W, H, cl.cross), Hm]);
+      if (H2) Hm = H2;
+      for (const gate of [2, 1.5]) {
+        F.reassign(Hm, gate * sc, house.allc);
+        if (F.groups.length === 0) return null;
+        Hm = F.fit(Hm, 100).H;
+      }
+    }
+    const st = F.stats(Hm, sc);
+    // sans ligne centrale, la position du centre le long de la hog line est mal contrainte : confiance réduite
+    const confidence = Math.max(0, Math.min(1, 1.3 - st.med)) * st.inl * (centerLine ? 1 : 0.5);
+    return { Hm, confidence, centerLine, pair: o };
+  };
+
   let chosen = options[0];
   let cl: ReturnType<typeof detectCenterLine> = null;
   for (const o of options) {
-    const c = detectCenterLine(bh, W, H, o.house.e12, o.hog, sc0);
+    const c = detectCenterLine(bh, W, H, o.house.e12, o.hog, sc);
     if (c) {
       chosen = o;
       cl = c;
       break;
     }
   }
-  const best = chosen;
-  const hog = best.hog;
-  const house = best.house.refine();
-  const sc = Math.max(W, H) / 960;
-  const F = new HomographyFitter(house.groups, hog.pts, sc);
-  if (F.groups.length === 0) return null;
-
-  // Multi-départ sur un sous-échantillon, puis ajustement complet du meilleur
-  const multiStart = (cands: Mat3[]): Mat3 | null => {
-    let bestFit: { H: Mat3; cost: number } | null = null;
-    for (const H0 of cands) {
-      const f = F.fit(H0, 15, 60);
-      if (Number.isFinite(f.cost) && (!bestFit || f.cost < bestFit.cost)) bestFit = f;
-    }
-    return bestFit ? F.fit(bestFit.H, 100).H : null;
-  };
-  let Hm = multiStart(initCandidates(house, hog, W, H));
-  if (!Hm) return null;
-  for (const gate of [3, 2, 1.5]) {
-    F.reassign(Hm, gate * sc, house.allc);
-    if (F.groups.length === 0) return null;
-    Hm = F.fit(Hm, 100).H;
-  }
-  let centerLine = false;
-  if (cl) {
-    F.lines = [{ pts: cl.pts, axis: 0, val: 0, name: 'center' }];
-    centerLine = true;
-    const H2 = multiStart([...initCandidates(house, hog, W, H, cl.cross), Hm]);
-    if (H2) Hm = H2;
-    for (const gate of [2, 1.5]) {
-      F.reassign(Hm, gate * sc, house.allc);
-      if (F.groups.length === 0) return null;
-      Hm = F.fit(Hm, 100).H;
-    }
-  }
-  const st = F.stats(Hm, sc);
-  const hl2 = hog.line;
-  // sans ligne centrale, la position du centre le long de la hog line est mal contrainte : confiance réduite
-  const confidence = Math.max(0, Math.min(1, 1.3 - st.med)) * st.inl * (centerLine ? 1 : 0.5);
+  const best = solve(chosen, cl);
+  if (!best) return null;
+  const { Hm, confidence, centerLine } = best;
 
   const points = {} as CalibrationPoints;
   for (const k of KEYS) {
@@ -1825,12 +2151,15 @@ export function calibrateFrameRings(rgba: Uint8ClampedArray, W: number, H: numbe
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     points[k] = { x: (x + 0.5) / W, y: (y + 0.5) / H };
   }
+  const hl2 = best.pair.hog.line;
+  // distance signée centre de l'image -> hog line, signe fixé par le côté de la maison (indépendant de l'orientation)
+  const houseSide = -Math.sign(sideOf(hl2, best.pair.house.e12.cx, best.pair.house.e12.cy)) || 1;
   return {
     points,
     confidence,
-    hogOffset: (sideOf(hl2, W / 2, H / 2) * Math.sign(hl2.dx || 1)) / H,
+    hogOffset: (sideOf(hl2, W / 2, H / 2) * houseSide) / H,
     hogAngle: Math.atan2(hl2.dy, hl2.dx),
     centerLine,
-    houseMask: best.label,
+    houseMask: best.pair.label,
   };
 }
