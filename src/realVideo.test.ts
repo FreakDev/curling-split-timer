@@ -42,7 +42,7 @@ function decodeScaledVideo(
       '-pix_fmt', 'rgba',
       'pipe:1',
     ],
-    { maxBuffer: 400 * 1024 * 1024 },
+    { maxBuffer: 4000 * 1024 * 1024 },
   );
   const frameBytes = width * height * 4;
   const numFrames = Math.floor(raw.length / frameBytes);
@@ -294,3 +294,82 @@ describe.skipIf(!pxl1805Negatives.every((n) => existsSync(pxl1805(n))))(
     }
   },
 );
+
+// Lancers 4K du 24/12 (dossier Drive, non versionné) : chronométrage avec l'image pleine résolution.
+// Vérité terrain mesurée image par image en 4K (centre de la pierre sur la ligne), calibration de l'appli.
+const lancersDir = process.env.CST_LANCERS_DIR ?? 'G:/My Drive/curling/video/Split_timer/lancers';
+const CAL_1805_A: CalibrationPoints = {
+  backCenter: { x: 0.1243, y: 0.5413 },
+  hogCenter: { x: 0.7806, y: 0.741 },
+  houseLeft: { x: -0.1706, y: 0.5809 },
+  houseRight: { x: 0.5078, y: 0.5435 },
+};
+const CAL_1805_B: CalibrationPoints = {
+  backCenter: { x: 0.2967, y: 0.5768 },
+  hogCenter: { x: 0.845, y: 0.75 },
+  houseLeft: { x: 0.0508, y: 0.6085 },
+  houseRight: { x: 0.6166, y: 0.58 },
+};
+const hdThrows = [
+  { k: 2, cal: CAL_1805_A, back: 2.4821, hog: 6.3376 },
+  { k: 4, cal: CAL_1805_A, back: 2.8805, hog: 7.0256 },
+  { k: 6, cal: CAL_1805_A, back: 2.9951, hog: 6.7946 },
+  { k: 12, cal: CAL_1805_B, back: 3.4483, hog: 7.2464 },
+].map((x) => ({ ...x, path: `${lancersDir}/PXL_20261224_180502091~2_throw_${String(x.k).padStart(2, '0')}.mp4` }));
+
+describe.skipIf(!hdThrows.every((x) => existsSync(x.path)))('lancers 4K : suivi haute définition aux lignes', () => {
+  it('date back line, hog line et split à moins de 60 ms de la vérité terrain', () => {
+    const HW = 1080, HH = 1920, D = 4, LW = HW / D, LH = HH / D;
+    for (const th of hdThrows) {
+      const frames = decodeScaledVideo(th.path, HW, HH);
+      const tracker = new SplitTracker();
+      tracker.setCalibration(th.cal);
+      let done: { splitSec: number; tBack: number; tHog: number } | null = null;
+      frames.forEach((f, i) => {
+        const low = new Uint8ClampedArray(LW * LH * 4);
+        for (let y = 0; y < LH; y++) {
+          for (let x = 0; x < LW; x++) {
+            let r = 0, g = 0, b = 0;
+            for (let dy = 0; dy < D; dy++) {
+              let o = ((y * D + dy) * HW + x * D) * 4;
+              for (let dx = 0; dx < D; dx++, o += 4) { r += f[o]; g += f[o + 1]; b += f[o + 2]; }
+            }
+            const q = (y * LW + x) * 4;
+            low[q] = r / 16; low[q + 1] = g / 16; low[q + 2] = b / 16; low[q + 3] = 255;
+          }
+        }
+        const hd = {
+          width: HW,
+          height: HH,
+          getRegion(x0: number, y0: number, w: number, h: number, ow: number, oh: number) {
+            const out = new Uint8ClampedArray(ow * oh * 4);
+            // Moyenne de boîte, comme drawImage avec lissage
+            const sx = w / ow, sy = h / oh;
+            for (let j = 0; j < oh; j++) {
+              const ya = Math.floor(y0 + j * sy), yb = Math.max(ya + 1, Math.ceil(y0 + (j + 1) * sy));
+              for (let i2 = 0; i2 < ow; i2++) {
+                const xa = Math.floor(x0 + i2 * sx), xb = Math.max(xa + 1, Math.ceil(x0 + (i2 + 1) * sx));
+                let r = 0, g = 0, b = 0, n = 0;
+                for (let yy = ya; yy < Math.min(HH, yb); yy++) {
+                  for (let xx = xa; xx < Math.min(HW, xb); xx++) {
+                    const o = (yy * HW + xx) * 4;
+                    r += f[o]; g += f[o + 1]; b += f[o + 2]; n++;
+                  }
+                }
+                const q = (j * ow + i2) * 4;
+                out[q] = r / n; out[q + 1] = g / n; out[q + 2] = b / n; out[q + 3] = 255;
+              }
+            }
+            return out;
+          },
+        };
+        const res = tracker.processFrame(low, LW, LH, i / 30, hd);
+        if (res.completedSplit && !done) done = res.completedSplit;
+      });
+      expect(done, `lancer ${th.k}`).not.toBeNull();
+      expect(Math.abs(done!.tBack - th.back), `back ${th.k}`).toBeLessThan(0.06);
+      expect(Math.abs(done!.tHog - th.hog), `hog ${th.k}`).toBeLessThan(0.06);
+      expect(Math.abs(done!.splitSec - (th.hog - th.back)), `split ${th.k}`).toBeLessThan(0.06);
+    }
+  }, 600000);
+});

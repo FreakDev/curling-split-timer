@@ -12,7 +12,7 @@ import {
   type Point2D,
 } from './geometry';
 import { calibrateFrameRings, RING_CALIBRATION_LONG_SIDE, type RingFrameResult } from './ringCalibration';
-import { SplitTracker, type SplitMeasurement, type StoneDetection } from './tracker';
+import { SplitTracker, type HdFrameSource, type SplitMeasurement, type StoneDetection } from './tracker';
 
 const STORAGE_KEY = 'cst:calibration:v1';
 const PROCESS_LONG_SIDE = 480;
@@ -56,6 +56,9 @@ const btnToggleCal = document.getElementById('btnToggleCal') as HTMLButtonElemen
 
 const procCanvas = document.createElement('canvas');
 const procCtx = procCanvas.getContext('2d', { willReadFrequently: true })!;
+// Recadrages en pleine résolution autour des lignes (suivi fin de la pierre)
+const hdCanvas = document.createElement('canvas');
+const hdCtx = hdCanvas.getContext('2d', { willReadFrequently: true })!;
 const calibCanvas = document.createElement('canvas');
 const calibCtx = calibCanvas.getContext('2d', { willReadFrequently: true })!;
 
@@ -161,6 +164,31 @@ function captureWorkFrame(): ImageData | null {
   procCtx.drawImage(video, 0, 0, w, h);
   return procCtx.getImageData(0, 0, w, h);
 }
+
+/** Accès à l'image vidéo native (pleine résolution) pour le suivi fin autour des lignes. */
+const hdFrameSource: HdFrameSource = {
+  get width() {
+    return video.videoWidth;
+  },
+  get height() {
+    return video.videoHeight;
+  },
+  getRegion(x: number, y: number, w: number, h: number, outW: number, outH: number): Uint8ClampedArray | null {
+    if (!video.videoWidth || w <= 0 || h <= 0 || outW <= 0 || outH <= 0) return null;
+    if (hdCanvas.width !== outW || hdCanvas.height !== outH) {
+      hdCanvas.width = outW;
+      hdCanvas.height = outH;
+    }
+    hdCtx.imageSmoothingEnabled = true;
+    hdCtx.imageSmoothingQuality = 'high';
+    try {
+      hdCtx.drawImage(video, x, y, w, h, 0, 0, outW, outH);
+      return hdCtx.getImageData(0, 0, outW, outH).data;
+    } catch {
+      return null;
+    }
+  },
+};
 
 function updateStatusUi(state: string, liveElapsedSec: number | null): void {
   statusDot.className = 'status-dot';
@@ -434,7 +462,7 @@ function onVideoFrame(mediaTimeSec: number): void {
 
   const frame = captureWorkFrame();
   if (frame) {
-    const res = tracker.processFrame(frame.data, frame.width, frame.height, mediaTimeSec);
+    const res = tracker.processFrame(frame.data, frame.width, frame.height, mediaTimeSec, hdFrameSource);
     lastDetection = res.detection;
     if (res.completedSplit) {
       recordSplit(res.completedSplit);

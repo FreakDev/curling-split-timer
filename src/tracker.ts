@@ -8,6 +8,9 @@ import {
   type Point2D,
   type SheetHomography,
 } from './geometry';
+import { HdLineRefiner, type FineCrossing, type HdFrameSource } from './stoneRefiner';
+
+export type { HdFrameSource } from './stoneRefiner';
 
 export type TrackerState = 'NO_BG' | 'NO_ICE' | 'READY' | 'TIMING' | 'COOLDOWN';
 
@@ -191,6 +194,12 @@ export class SplitTracker {
   private lastGlobalDisturbance = false;
   private staleSince: number | null = null;
   private iceRetryAt = 0;
+
+  // Suivi haute définition autour des lignes (si l'image pleine résolution est fournie)
+  private readonly refiner = new HdLineRefiner();
+  private hdActive = false;
+  /** Split détecté à la hog line (image réduite) en attente de la mesure fine du franchissement */
+  private pendingHog: { tBack: number; tHogCoarse: number; since: number } | null = null;
 
   constructor(options: TrackerOptions = {}) {
     this.opts = { ...DEFAULT_OPTIONS, ...options };
@@ -381,6 +390,8 @@ export class SplitTracker {
     this.timingConfirmed = false;
     this.timingTrack = [];
     this.staleSince = null;
+    this.pendingHog = null;
+    this.refiner.reset();
     this.state = !this.bgR ? 'NO_BG' : this.sceneLooksLikeIce() ? 'READY' : 'NO_ICE';
   }
 
@@ -496,6 +507,7 @@ export class SplitTracker {
     width: number,
     height: number,
     timestampSec: number,
+    hd?: HdFrameSource,
   ): FrameProcessResult {
     this.ensureDimensions(width, height);
 
@@ -574,7 +586,67 @@ export class SplitTracker {
       this.staleSince = null;
     }
 
+    this.updateHd(hd, timestampSec);
     return this.stepStateMachine(detection, timestampSec);
+  }
+
+  /**
+   * Mesure fine de la pierre dans l'image pleine résolution, autour de la back line (avant et pendant le
+   * chronométrage) et de la hog line (pendant le chronométrage). Ne modifie pas la détection grossière.
+   */
+  private updateHd(hd: HdFrameSource | undefined, t: number): void {
+    this.hdActive = false;
+    if (!hd || !this.calNormalized || this.lastGlobalDisturbance) return;
+    if (!this.refiner.configure(this.calNormalized, hd.width, hd.height)) return;
+    this.hdActive = true;
+    const speed = Math.max(0.6, Math.min(6, this.smoothVy || 2));
+    const { Y_BACK_M, Y_HOG_M } = SHEET_CONSTANTS;
+    if (this.state === 'READY' || this.state === 'TIMING') {
+      this.refiner.update(Y_BACK_M, hd, t, speed);
+    }
+    if (this.state === 'TIMING' || this.pendingHog) {
+      this.refiner.update(Y_HOG_M, hd, t, speed);
+    }
+  }
+
+  /**
+   * Une datation fine remplace la datation grossière si elle repose sur une série de mesures régulières.
+   * L'image réduite peut dater le passage avec beaucoup de retard (pierre perdue sur les cercles colorés),
+   * d'où une tolérance plus large lorsque la série fine est longue et bien alignée.
+   */
+  private isFineCrossingUsable(fine: FineCrossing, coarse: number): boolean {
+    const d = Math.abs(fine.t - coarse);
+    if (Math.abs(fine.x - this.trackX) > 0.45) return false;
+    if ((fine.n >= 6 && fine.rms <= 0.05) || (fine.n >= 8 && fine.rms <= 0.09)) return d < 1.0;
+    return d < 0.4;
+  }
+
+  /** Termine un split en attente de la mesure fine de la hog line. */
+  private finalizePendingHog(t: number, force: boolean): SplitMeasurement | null {
+    const p = this.pendingHog;
+    if (!p) return null;
+    const { Y_HOG_M, SPLIT_DISTANCE_M } = SHEET_CONSTANTS;
+    // Attend que la pierre ait nettement dépassé la ligne (ou qu'elle ne soit plus mesurée finement)
+    const waiting =
+      !this.refiner.hasPassed(Y_HOG_M, t, this.trackX, 0.25) &&
+      this.refiner.obsAge(Y_HOG_M, t, this.trackX) < 0.2 &&
+      t - p.since < 0.5;
+    if (!force && this.hdActive && waiting) return null;
+    this.pendingHog = null;
+    const fine = this.refiner.crossingTime(Y_HOG_M, p.tHogCoarse, this.trackX, p.since + 0.5);
+    const tHog = fine && this.isFineCrossingUsable(fine, p.tHogCoarse) ? fine.t : p.tHogCoarse;
+    const splitSec = tHog - p.tBack;
+    if (splitSec < this.opts.minSplitSec || splitSec > this.opts.maxSplitSec) return null;
+    const m: SplitMeasurement = {
+      id: this.nextMeasurementId++,
+      splitSec,
+      avgSpeedMps: SPLIT_DISTANCE_M / splitSec,
+      tBack: p.tBack,
+      tHog,
+      recordedAtMs: Date.now(),
+    };
+    this.lastSplit = m;
+    return m;
   }
 
   private adaptBackground(rgba: Uint8ClampedArray, alpha: number): void {
@@ -1169,8 +1241,8 @@ export class SplitTracker {
     detection: StoneDetection | null,
     t: number,
   ): FrameProcessResult {
-    let completedSplit: SplitMeasurement | null = null;
-    const { Y_BACK_M, Y_HOG_M, SPLIT_DISTANCE_M } = SHEET_CONSTANTS;
+    let completedSplit: SplitMeasurement | null = this.finalizePendingHog(t, false);
+    const { Y_BACK_M, Y_HOG_M } = SHEET_CONSTANTS;
 
     // Filtrage d'aberrations adapté à la résolution verticale locale (évite de rejeter un saut d'1 pixel au loin)
     let validDet = detection;
@@ -1284,15 +1356,9 @@ export class SplitTracker {
               splitSec >= this.opts.minSplitSec &&
               splitSec <= this.opts.maxSplitSec
             ) {
-              completedSplit = {
-                id: this.nextMeasurementId++,
-                splitSec,
-                avgSpeedMps: SPLIT_DISTANCE_M / splitSec,
-                tBack: this.tBack,
-                tHog: crossHog,
-                recordedAtMs: Date.now(),
-              };
-              this.lastSplit = completedSplit;
+              // Le franchissement fin de la hog line est daté dès que la pierre l'a nettement dépassée
+              this.pendingHog = { tBack: this.tBack, tHogCoarse: crossHog, since: t };
+              completedSplit = this.finalizePendingHog(t, !this.hdActive) ?? completedSplit;
               this.state = 'COOLDOWN';
               this.cooldownSince = t;
             } else {
@@ -1311,6 +1377,11 @@ export class SplitTracker {
         this.isTrackConfirmed(this.timingTrack, this.opts.confirmTimingSpeedMps, 0, 0.4)
       ) {
         this.timingConfirmed = true;
+        // Datation fine du franchissement de la back line (image pleine résolution)
+        const fine = this.hdActive && this.tBack !== null ? this.refiner.crossingTime(Y_BACK_M, this.tBack, this.trackX) : null;
+        if (fine && this.tBack !== null && fine.t < t && this.isFineCrossingUsable(fine, this.tBack)) {
+          this.tBack = fine.t;
+        }
       }
 
       if (this.state === 'TIMING') {
