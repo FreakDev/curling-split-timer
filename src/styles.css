@@ -81,6 +81,27 @@ body,
   gap: 8px;
 }
 
+.hud-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Lien discret vers la page de debug (tests sur vidéo, performances) */
+.debug-link {
+  pointer-events: auto;
+  color: var(--muted);
+  opacity: 0.55;
+  font-size: 11px;
+  text-decoration: none;
+  padding: 6px 4px;
+}
+
+.debug-link:hover,
+.debug-link:focus-visible {
+  opacity: 1;
+}
+
 .status-dot {
   width: 9px;
   height: 9px;

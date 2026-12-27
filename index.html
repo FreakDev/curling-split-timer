@@ -25,9 +25,12 @@
         <div class="hud-top">
           <div class="status-pill" id="statusPill">
             <span class="status-dot" id="statusDot"></span>
-            <span id="statusText">Choisissez caméra ou vidéo</span>
+            <span id="statusText">Appuyez sur Caméra pour démarrer</span>
           </div>
-          <div class="fps-pill" id="fpsPill">-- fps</div>
+          <div class="hud-right">
+            <div class="fps-pill" id="fpsPill">-- fps</div>
+            <a class="debug-link" href="./debug.html" title="Mode debug (tests sur vidéo, performances)">debug</a>
+          </div>
         </div>
 
         <div class="timer-card" id="timerCard">
@@ -40,11 +43,8 @@
 
         <div class="controls-bar">
           <button class="btn btn-primary" id="btnCamera">Caméra</button>
-          <label class="btn" for="fileInput">Vidéo</label>
-          <input id="fileInput" type="file" accept="video/*" hidden />
           <button class="btn" id="btnAutoCal">Auto-calibrer</button>
           <button class="btn" id="btnBgCapture">Glace vide</button>
-          <button class="btn btn-icon" id="btnPlayPause" hidden title="Lecture / Pause">⏸</button>
           <button class="btn btn-icon" id="btnToggleCal" title="Afficher / verrouiller repères">✎</button>
         </div>
 

@@ -8,7 +8,7 @@ import {
   type CalibrationPoints,
   type SheetHomography,
 } from './geometry';
-import { SplitTracker } from './tracker';
+import { SplitTracker, type TrackerDebugEvent } from './tracker';
 
 /**
  * Rend une glace de curling synthétique en perspective (vue côté après la hog line vers le hack)
@@ -394,5 +394,96 @@ describe('SplitTracker & autoCalibrate synthetic end-to-end', () => {
     }
     expect(measured).not.toBeNull();
     expect(Math.abs(measured! - expectedSplit)).toBeLessThan(0.03);
+  });
+});
+
+describe('SplitTracker debug instrumentation', () => {
+  const width = 180;
+  const height = 320;
+  const calNorm: CalibrationPoints = {
+    backCenter: { x: 0.48, y: 0.22 },
+    houseLeft: { x: 0.25, y: 0.32 },
+    houseRight: { x: 0.72, y: 0.30 },
+    hogCenter: { x: 0.53, y: 0.78 },
+  };
+  const homography = buildSheetHomography(scaleCalibration(calNorm, width, height))!;
+
+  function runThrow(tracker: SplitTracker): number[] {
+    tracker.setCalibration(calNorm);
+    tracker.captureBackground(renderSyntheticIceFrame(width, height, homography), width, height);
+    const dt = 1 / 30;
+    const speed = SHEET_CONSTANTS.SPLIT_DISTANCE_M / 3.2;
+    const splits: number[] = [];
+    let t = 0;
+    for (let y = -2.7; y <= 7.5; y += speed * dt) {
+      const frame = renderSyntheticIceFrame(width, height, homography, {
+        stone: { xM: 0.05, yFrontM: y, includeThrower: y < 4.5 },
+      });
+      const res = tracker.processFrame(frame, width, height, t);
+      if (res.completedSplit) splits.push(res.completedSplit.splitSec);
+      t += dt;
+    }
+    return splits;
+  }
+
+  it('reports the throw lifecycle without changing the measured split', () => {
+    const plain = runThrow(new SplitTracker({ bgLearnRate: 0 }));
+
+    const events: TrackerDebugEvent[] = [];
+    const tracker = new SplitTracker({ bgLearnRate: 0 });
+    tracker.setDebugListener((ev) => events.push(ev));
+    let sawCandidates = false;
+    const origProcess = tracker.processFrame.bind(tracker);
+    tracker.processFrame = (...args: Parameters<SplitTracker['processFrame']>) => {
+      const r = origProcess(...args);
+      if (tracker.getDebugSnapshot().candidates.length > 0) sawCandidates = true;
+      return r;
+    };
+    const debugged = runThrow(tracker);
+
+    expect(plain).toHaveLength(1);
+    expect(debugged).toEqual(plain);
+    const types = events.map((e) => e.type);
+    expect(types[0]).toBe('background');
+    expect(types).toContain('timing-start');
+    expect(types).toContain('timing-confirmed');
+    const split = events.find((e) => e.type === 'split');
+    expect(split && split.type === 'split' && split.splitSec).toBeCloseTo(plain[0], 6);
+    expect(sawCandidates).toBe(true);
+
+    const snap = tracker.getDebugSnapshot();
+    expect(snap.hasBackground).toBe(true);
+    expect(snap.iceRecognized).toBe(true);
+    expect(snap.timings.detectMs).toBeGreaterThanOrEqual(0);
+    expect(snap.mask?.width).toBe(width);
+  });
+
+  it('explains why an aborted throw is rejected', () => {
+    const events: TrackerDebugEvent[] = [];
+    const tracker = new SplitTracker({ bgLearnRate: 0 });
+    tracker.setDebugListener((ev) => events.push(ev));
+    tracker.setCalibration(calNorm);
+    const emptyIce = renderSyntheticIceFrame(width, height, homography);
+    tracker.captureBackground(emptyIce, width, height);
+    const dt = 1 / 30;
+    let t = 0;
+    // Pierre lancée puis qui disparaît avant la hog line (sortie du champ / perdue)
+    for (let y = -2.7; y <= 2.5; y += 0.09) {
+      tracker.processFrame(
+        renderSyntheticIceFrame(width, height, homography, { stone: { xM: 0, yFrontM: y } }),
+        width,
+        height,
+        t,
+      );
+      t += dt;
+    }
+    for (let k = 0; k < 60; k++) {
+      tracker.processFrame(emptyIce, width, height, t);
+      t += dt;
+    }
+    expect(events.some((e) => e.type === 'timing-start')).toBe(true);
+    const rejected = events.filter((e) => e.type === 'throw-rejected');
+    expect(rejected.length).toBeGreaterThan(0);
+    expect(events.some((e) => e.type === 'split')).toBe(false);
   });
 });

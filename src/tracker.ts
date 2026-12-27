@@ -8,9 +8,64 @@ import {
   type Point2D,
   type SheetHomography,
 } from './geometry';
-import { HdLineRefiner, type FineCrossing, type HdFrameSource } from './stoneRefiner';
+import { HdLineRefiner, type FineCrossing, type HdFrameSource, type HdZoneDebugInfo } from './stoneRefiner';
 
-export type { HdFrameSource } from './stoneRefiner';
+export type { HdFrameSource, HdZoneDebugInfo } from './stoneRefiner';
+
+/** Événement de diagnostic émis par le tracker (uniquement si un écouteur de debug est installé). */
+export type TrackerDebugEvent =
+  | { type: 'background'; t: number | null; reason: string; iceFraction: number; state: TrackerState }
+  | { type: 'disturbance'; t: number; active: boolean }
+  | { type: 'timing-start'; t: number; tBack: number; sheetX: number }
+  | { type: 'timing-confirmed'; t: number; tBackCoarse: number; tBackFine: number | null; tBack: number }
+  | { type: 'throw-rejected'; t: number; reason: string; elapsedSec: number | null }
+  | {
+      type: 'split';
+      t: number;
+      id: number;
+      splitSec: number;
+      tBack: number;
+      tHog: number;
+      tHogCoarse: number;
+      tHogFine: number | null;
+      fineUsed: boolean;
+    }
+  | { type: 'rearm'; t: number; reason: string };
+
+export interface TrackerDebugCandidate {
+  sheetX: number;
+  sheetY: number;
+  score: number;
+  pixelCount: number;
+  strongCount: number;
+  widthM: number;
+}
+
+/** Instantané interne du tracker pour la page de debug (copie, sans effet sur le suivi). */
+export interface TrackerDebugSnapshot {
+  state: TrackerState;
+  internalState: TrackerState;
+  timingConfirmed: boolean;
+  hasBackground: boolean;
+  iceFraction: number;
+  iceRecognized: boolean;
+  diffFraction: number;
+  motionFraction: number;
+  globalDisturbance: boolean;
+  hdActive: boolean;
+  tBack: number | null;
+  pendingHog: boolean;
+  /** Détection brute de la dernière image (avant filtrage et validation de piste) */
+  rawDetection: StoneDetection | null;
+  candidates: TrackerDebugCandidate[];
+  readyTrack: Array<{ t: number; x: number; y: number }>;
+  timingTrack: Array<{ t: number; x: number; y: number }>;
+  /** Durées (ms) des étapes de la dernière image : détection grossière, suivi HD, automate */
+  timings: { detectMs: number; hdMs: number; stateMs: number };
+  hdZones: HdZoneDebugInfo[];
+  /** Masque de premier plan nettoyé (1 = faible, 2 = granit) à la résolution de traitement */
+  mask: { data: Uint8Array; width: number; height: number } | null;
+}
 
 export type TrackerState = 'NO_BG' | 'NO_ICE' | 'READY' | 'TIMING' | 'COOLDOWN';
 
@@ -201,8 +256,61 @@ export class SplitTracker {
   /** Split détecté à la hog line (image réduite) en attente de la mesure fine du franchissement */
   private pendingHog: { tBack: number; tHogCoarse: number; since: number } | null = null;
 
+  // Diagnostic (page de debug uniquement) : aucun coût quand aucun écouteur n'est installé
+  private debugListener: ((ev: TrackerDebugEvent) => void) | null = null;
+  private debugCandidates: TrackerDebugCandidate[] = [];
+  private debugRawDetection: StoneDetection | null = null;
+  private debugTimings = { detectMs: 0, hdMs: 0, stateMs: 0 };
+  private bgReason = 'auto';
+  private lastFrameT: number | null = null;
+
   constructor(options: TrackerOptions = {}) {
     this.opts = { ...DEFAULT_OPTIONS, ...options };
+  }
+
+  /** Active le diagnostic détaillé (événements + instantanés). `null` le désactive. */
+  public setDebugListener(listener: ((ev: TrackerDebugEvent) => void) | null): void {
+    this.debugListener = listener;
+  }
+
+  private emit(ev: TrackerDebugEvent): void {
+    this.debugListener?.(ev);
+  }
+
+  /** Copie de l'état interne pour l'affichage de debug (à n'appeler que depuis la page de debug). */
+  public getDebugSnapshot(): TrackerDebugSnapshot {
+    return {
+      state: this.getState(),
+      internalState: this.state,
+      timingConfirmed: this.timingConfirmed,
+      hasBackground: this.bgR !== null,
+      iceFraction: this.iceFraction,
+      iceRecognized: this.sceneLooksLikeIce(),
+      diffFraction: this.lastDiffFraction,
+      motionFraction: this.lastMotionFraction,
+      globalDisturbance: this.lastGlobalDisturbance,
+      hdActive: this.hdActive,
+      tBack: this.tBack,
+      pendingHog: this.pendingHog !== null,
+      rawDetection: this.debugRawDetection,
+      candidates: this.debugCandidates.slice(),
+      readyTrack: this.readyTrack.map((p) => ({ ...p })),
+      timingTrack: this.timingTrack.map((p) => ({ ...p })),
+      timings: { ...this.debugTimings },
+      hdZones: this.refiner.debugZones(),
+      mask: this.cleanMask ? { data: this.cleanMask, width: this.width, height: this.height } : null,
+    };
+  }
+
+  /** Abandon d'un chronométrage interne : diagnostic uniquement. */
+  private rejectThrow(t: number, reason: string): void {
+    if (!this.debugListener) return;
+    this.emit({
+      type: 'throw-rejected',
+      t,
+      reason: this.timingConfirmed ? reason : `${reason} (glisse non validée)`,
+      elapsedSec: this.tBack !== null ? t - this.tBack : null,
+    });
   }
 
   public getState(): TrackerState {
@@ -307,7 +415,8 @@ export class SplitTracker {
     return buildSheetHomography(calNormalized) !== null;
   }
 
-  public captureBackground(rgba: Uint8ClampedArray, width: number, height: number): void {
+  public captureBackground(rgba: Uint8ClampedArray, width: number, height: number, reason = 'manuel'): void {
+    this.bgReason = reason;
     this.ensureDimensions(width, height);
     const n = width * height;
     this.bgR = new Float32Array(n);
@@ -340,6 +449,15 @@ export class SplitTracker {
     this.iceFraction = this.computeIceFraction();
     this.staleSince = null;
     this.resetRunState();
+    if (this.debugListener) {
+      this.emit({
+        type: 'background',
+        t: this.lastFrameT,
+        reason: this.bgReason,
+        iceFraction: this.iceFraction,
+        state: this.state,
+      });
+    }
   }
 
   /**
@@ -510,9 +628,16 @@ export class SplitTracker {
     hd?: HdFrameSource,
   ): FrameProcessResult {
     this.ensureDimensions(width, height);
+    this.lastFrameT = timestampSec;
+    const dbg = this.debugListener !== null;
+    if (dbg) {
+      this.debugCandidates = [];
+      this.debugRawDetection = null;
+      this.debugTimings = { detectMs: 0, hdMs: 0, stateMs: 0 };
+    }
 
     if (!this.bgR || !this.bgG || !this.bgB || !this.bgLuma) {
-      this.captureBackground(rgba, width, height);
+      this.captureBackground(rgba, width, height, 'auto (première image)');
     }
 
     if (
@@ -535,7 +660,7 @@ export class SplitTracker {
     if (this.state === 'NO_ICE') {
       if (timestampSec >= this.iceRetryAt || timestampSec < this.iceRetryAt - 5) {
         this.iceRetryAt = timestampSec + 1.0;
-        this.captureBackground(rgba, width, height);
+        this.captureBackground(rgba, width, height, 'nouvel essai (glace non reconnue)');
       }
       if (this.state === 'NO_ICE') {
         return {
@@ -548,13 +673,23 @@ export class SplitTracker {
       }
     }
 
+    const wasDisturbed = this.lastGlobalDisturbance;
+    const tDetect = dbg ? performance.now() : 0;
     let detection = this.detectLeadingStone(rgba, timestampSec);
+    if (dbg) {
+      this.debugTimings.detectMs = performance.now() - tDetect;
+      this.debugRawDetection = detection;
+      if (wasDisturbed !== this.lastGlobalDisturbance) {
+        this.emit({ type: 'disturbance', t: timestampSec, active: this.lastGlobalDisturbance });
+      }
+    }
 
     // Changement global de l'image (caméra bougée, secousse, saut de lumière) : rien n'est fiable
     if (this.lastGlobalDisturbance) {
       detection = null;
       this.readyTrack = [];
       if (this.state === 'TIMING' && !this.timingConfirmed) {
+        this.rejectThrow(timestampSec, 'mouvement de caméra');
         this.tBack = null;
         this.state = 'READY';
       }
@@ -573,7 +708,7 @@ export class SplitTracker {
       } else if (this.staleSince === null) {
         this.staleSince = timestampSec;
       } else if (timestampSec - this.staleSince >= STALE_BG_STABLE_SEC) {
-        this.captureBackground(rgba, width, height);
+        this.captureBackground(rgba, width, height, 'fond obsolète (scène changée puis stable)');
         return {
           state: this.state,
           detection: null,
@@ -586,8 +721,17 @@ export class SplitTracker {
       this.staleSince = null;
     }
 
+    if (!dbg) {
+      this.updateHd(hd, timestampSec);
+      return this.stepStateMachine(detection, timestampSec);
+    }
+    const tHd = performance.now();
     this.updateHd(hd, timestampSec);
-    return this.stepStateMachine(detection, timestampSec);
+    const tState = performance.now();
+    this.debugTimings.hdMs = tState - tHd;
+    const result = this.stepStateMachine(detection, timestampSec);
+    this.debugTimings.stateMs = performance.now() - tState;
+    return result;
   }
 
   /**
@@ -634,9 +778,20 @@ export class SplitTracker {
     if (!force && this.hdActive && waiting) return null;
     this.pendingHog = null;
     const fine = this.refiner.crossingTime(Y_HOG_M, p.tHogCoarse, this.trackX, p.since + 0.5);
-    const tHog = fine && this.isFineCrossingUsable(fine, p.tHogCoarse) ? fine.t : p.tHogCoarse;
+    const fineUsed = fine !== null && this.isFineCrossingUsable(fine, p.tHogCoarse);
+    const tHog = fine && fineUsed ? fine.t : p.tHogCoarse;
     const splitSec = tHog - p.tBack;
-    if (splitSec < this.opts.minSplitSec || splitSec > this.opts.maxSplitSec) return null;
+    if (splitSec < this.opts.minSplitSec || splitSec > this.opts.maxSplitSec) {
+      if (this.debugListener) {
+        this.emit({
+          type: 'throw-rejected',
+          t,
+          reason: `split fin hors bornes (${splitSec.toFixed(2)} s)`,
+          elapsedSec: splitSec,
+        });
+      }
+      return null;
+    }
     const m: SplitMeasurement = {
       id: this.nextMeasurementId++,
       splitSec,
@@ -646,6 +801,19 @@ export class SplitTracker {
       recordedAtMs: Date.now(),
     };
     this.lastSplit = m;
+    if (this.debugListener) {
+      this.emit({
+        type: 'split',
+        t,
+        id: m.id,
+        splitSec,
+        tBack: p.tBack,
+        tHog,
+        tHogCoarse: p.tHogCoarse,
+        tHogFine: fine ? fine.t : null,
+        fineUsed,
+      });
+    }
     return m;
   }
 
@@ -1110,6 +1278,16 @@ export class SplitTracker {
       } else if (this.state === 'COOLDOWN') {
         score = quality * (1 + 0.05 * Math.max(0, sheetY));
       }
+      if (this.debugListener) {
+        this.debugCandidates.push({
+          sheetX,
+          sheetY,
+          score,
+          pixelCount: allCount,
+          strongCount: strongPts.length,
+          widthM,
+        });
+      }
 
       if (!bestCand || score > bestCand.score) {
         bestCand = {
@@ -1311,6 +1489,9 @@ export class SplitTracker {
             this.state = 'TIMING';
             this.timingConfirmed = false;
             this.timingTrack = this.readyTrack.slice();
+            if (this.debugListener) {
+              this.emit({ type: 'timing-start', t, tBack: crossBack, sheetX: validDet.sheetX });
+            }
           }
         }
       }
@@ -1339,6 +1520,7 @@ export class SplitTracker {
         }
 
         if (validDet.sheetY < Y_BACK_M - 0.35) {
+          this.rejectThrow(t, 'retour derrière la back line');
           this.tBack = null;
           this.state = 'READY';
         } else {
@@ -1362,6 +1544,12 @@ export class SplitTracker {
               this.state = 'COOLDOWN';
               this.cooldownSince = t;
             } else {
+              this.rejectThrow(
+                t,
+                this.timingConfirmed
+                  ? `split hors bornes (${splitSec.toFixed(2)} s)`
+                  : 'hog line franchie',
+              );
               this.state = 'READY';
             }
             this.tBack = null;
@@ -1377,10 +1565,20 @@ export class SplitTracker {
         this.isTrackConfirmed(this.timingTrack, this.opts.confirmTimingSpeedMps, 0, 0.4)
       ) {
         this.timingConfirmed = true;
+        const tBackCoarse = this.tBack;
         // Datation fine du franchissement de la back line (image pleine résolution)
         const fine = this.hdActive && this.tBack !== null ? this.refiner.crossingTime(Y_BACK_M, this.tBack, this.trackX) : null;
         if (fine && this.tBack !== null && fine.t < t && this.isFineCrossingUsable(fine, this.tBack)) {
           this.tBack = fine.t;
+        }
+        if (this.debugListener && tBackCoarse !== null && this.tBack !== null) {
+          this.emit({
+            type: 'timing-confirmed',
+            t,
+            tBackCoarse,
+            tBackFine: fine ? fine.t : null,
+            tBack: this.tBack,
+          });
         }
       }
 
@@ -1395,6 +1593,16 @@ export class SplitTracker {
           stallSec > maxStallSec ||
           elapsed > this.opts.maxSplitSec + 0.5
         ) {
+          if (this.debugListener) {
+            this.rejectThrow(
+              t,
+              lostSec > this.opts.lostTimeoutSec
+                ? `pierre perdue (${lostSec.toFixed(2)} s sans détection)`
+                : stallSec > maxStallSec
+                  ? `pierre arrêtée (${stallSec.toFixed(2)} s sans progression)`
+                  : `trop long (${elapsed.toFixed(2)} s)`,
+            );
+          }
           this.tBack = null;
           this.state = 'READY';
         }
@@ -1421,6 +1629,17 @@ export class SplitTracker {
       }
 
       if (newStoneAtHack || clearedZone || pastHogAndClear) {
+        if (this.debugListener) {
+          this.emit({
+            type: 'rearm',
+            t,
+            reason: newStoneAtHack
+              ? 'nouvelle pierre au hack'
+              : clearedZone
+                ? 'zone dégagée'
+                : 'pierre au-delà de la hog line',
+          });
+        }
         this.state = 'READY';
         this.cooldownSince = null;
         this.smoothVy = 0;

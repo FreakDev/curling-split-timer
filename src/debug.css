@@ -1,0 +1,244 @@
+/* Page de debug : image en haut (portrait) ou à gauche (paysage), panneau de diagnostic défilant */
+
+.debug-layout {
+  display: flex;
+  flex-direction: column;
+}
+
+.debug-layout .stage {
+  flex: 0 0 auto;
+  height: 56%;
+  min-height: 240px;
+}
+
+.debug-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  background: #0b1220;
+  border-top: 1px solid var(--panel-border);
+  padding: 8px 12px max(16px, env(safe-area-inset-bottom));
+  font-size: 12px;
+}
+
+@media (orientation: landscape) {
+  .debug-layout {
+    flex-direction: row;
+  }
+
+  .debug-layout .stage {
+    height: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .debug-panel {
+    flex: 0 0 min(380px, 42vw);
+    height: 100%;
+    border-top: none;
+    border-left: 1px solid var(--panel-border);
+    padding-top: max(8px, env(safe-area-inset-top));
+  }
+}
+
+/* Interface compacte sur la scène de debug (moins de place qu'en plein écran) */
+.debug-layout .timer-card {
+  top: 44px;
+  padding: 4px 14px;
+  min-width: 140px;
+}
+
+.debug-layout .timer-value {
+  font-size: clamp(30px, 7vw, 44px);
+}
+
+.debug-layout .history-strip {
+  bottom: 60px;
+}
+
+.debug-layout .hint-banner {
+  bottom: 96px;
+}
+
+.debug-layout .btn {
+  padding: 8px 11px;
+  font-size: 13px;
+}
+
+.dbg-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 0 6px;
+  font-size: 14px;
+}
+
+.dbg-back {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 13px;
+}
+
+.dbg-section {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 8px 0;
+}
+
+.dbg-section h2 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.dbg-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.btn.btn-small {
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 9px;
+  min-height: 36px;
+}
+
+.dbg-select {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--panel-border);
+  border-radius: 9px;
+  padding: 7px 6px;
+  font-size: 13px;
+  min-height: 36px;
+}
+
+.dbg-muted {
+  color: var(--muted);
+  font-weight: 400;
+  word-break: break-all;
+}
+
+#dbgSeek {
+  width: 100%;
+  margin: 6px 0 2px;
+}
+
+.dbg-kv {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0;
+}
+
+.dbg-kv > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dbg-kv span {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.dbg-kv b {
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.dbg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  margin: 6px 0;
+}
+
+.dbg-table th,
+.dbg-table td {
+  padding: 2px 4px;
+  text-align: right;
+}
+
+.dbg-table th:first-child,
+.dbg-table td:first-child {
+  text-align: left;
+}
+
+.dbg-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.dbg-table tr.warn td {
+  color: var(--warn);
+}
+
+.dbg-toggles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 4px 10px;
+}
+
+.dbg-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+}
+
+.dbg-check input {
+  width: 18px;
+  height: 18px;
+}
+
+.dbg-log {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.dbg-log li {
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  word-break: break-word;
+}
+
+.dbg-log-t {
+  color: var(--muted);
+  margin-right: 6px;
+}
+
+.dbg-log-kind {
+  display: inline-block;
+  min-width: 46px;
+  margin-right: 6px;
+  color: var(--accent);
+}
+
+.dbg-log-split .dbg-log-kind {
+  color: var(--ok);
+}
+
+.dbg-log-split {
+  color: #bbf7d0;
+}
+
+.dbg-log-rejet .dbg-log-kind,
+.dbg-log-erreur .dbg-log-kind {
+  color: var(--hog);
+}
+
+.dbg-log-calib .dbg-log-kind {
+  color: #fde047;
+}

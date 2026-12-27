@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1220" />
+    <meta name="robots" content="noindex" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%230b1220'/%3E%3Ccircle cx='32' cy='32' r='22' fill='none' stroke='%23f59e0b' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='9' fill='%23ef4444'/%3E%3C/svg%3E"
+    />
+    <title>CST — Debug</title>
+  </head>
+  <body class="debug-page">
+    <div id="app" class="debug-layout">
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+
+        <div class="hud-top">
+          <div class="status-pill" id="statusPill">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">Choisissez une source</span>
+          </div>
+          <div class="hud-right">
+            <div class="fps-pill" id="fpsPill">-- fps</div>
+          </div>
+        </div>
+
+        <div class="timer-card" id="timerCard">
+          <div class="timer-label" id="timerLabel">SPLIT BACK → HOG</div>
+          <div class="timer-value" id="timerValue">--.--</div>
+          <div class="timer-sub" id="timerSub">En attente d'une pierre</div>
+        </div>
+
+        <div class="history-strip" id="historyStrip" aria-label="Historique des lancers"></div>
+
+        <div class="controls-bar">
+          <button class="btn btn-primary" id="btnCamera">Caméra</button>
+          <button class="btn" id="btnAutoCal">Auto-calibrer</button>
+          <button class="btn" id="btnBgCapture">Glace vide</button>
+          <button class="btn btn-icon" id="btnToggleCal" title="Afficher / verrouiller repères">✎</button>
+        </div>
+
+        <div class="hint-banner" id="hintBanner" hidden></div>
+      </div>
+
+      <aside class="debug-panel" id="debugPanel">
+        <header class="dbg-header">
+          <strong>Mode debug</strong>
+          <a class="dbg-back" href="./">← Chronomètre</a>
+        </header>
+
+        <section class="dbg-section">
+          <h2>Source</h2>
+          <div class="dbg-row">
+            <label class="btn btn-small" for="dbgFile">Vidéo locale…</label>
+            <input id="dbgFile" type="file" accept="video/*" hidden />
+            <span class="dbg-muted" id="dbgSourceLabel">aucune</span>
+          </div>
+          <div class="dbg-row" id="dbgPlayback" hidden>
+            <button class="btn btn-small" id="dbgRewind" title="Retour au début">⏮</button>
+            <button class="btn btn-small" id="dbgStepBack" title="Image précédente">◀︎|</button>
+            <button class="btn btn-small" id="dbgPlay" title="Lecture / pause">▶</button>
+            <button class="btn btn-small" id="dbgStep" title="Image suivante">|▶︎</button>
+            <select id="dbgSpeed" class="dbg-select" title="Vitesse de lecture">
+              <option value="0.25">×0.25</option>
+              <option value="0.5">×0.5</option>
+              <option value="1" selected>×1</option>
+              <option value="2">×2</option>
+            </select>
+            <button class="btn btn-small" id="dbgExhaustive" title="Analyse déterministe de toutes les images">Toutes les images</button>
+          </div>
+          <div class="dbg-row" id="dbgPlaybackInfo" hidden>
+            <span class="dbg-muted" id="dbgFrameInfo">—</span>
+            <label class="dbg-check"><input type="checkbox" id="dbgLoop" /> boucle</label>
+          </div>
+          <input id="dbgSeek" type="range" min="0" max="1000" value="0" step="1" hidden aria-label="Position" />
+        </section>
+
+        <section class="dbg-section">
+          <h2>Performances</h2>
+          <div class="dbg-kv" id="dbgRates"></div>
+          <table class="dbg-table" id="dbgPerfTable">
+            <thead>
+              <tr><th>Étape (ms)</th><th>méd.</th><th>p95</th><th>max</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+          <div class="dbg-kv" id="dbgCalibPerf"></div>
+          <div class="dbg-kv" id="dbgDevice"></div>
+          <div class="dbg-row">
+            <button class="btn btn-small" id="dbgResetPerf">Remettre à zéro</button>
+          </div>
+        </section>
+
+        <section class="dbg-section">
+          <h2>Tracker</h2>
+          <div class="dbg-kv" id="dbgTracker"></div>
+        </section>
+
+        <section class="dbg-section">
+          <h2>Overlays</h2>
+          <div class="dbg-toggles" id="dbgToggles"></div>
+        </section>
+
+        <section class="dbg-section">
+          <h2>Journal <span class="dbg-muted" id="dbgLogCount"></span></h2>
+          <div class="dbg-row">
+            <button class="btn btn-small btn-primary" id="dbgExport">Exporter JSON</button>
+            <button class="btn btn-small" id="dbgClearLog">Vider</button>
+          </div>
+          <ol class="dbg-log" id="dbgLog" reversed></ol>
+        </section>
+      </aside>
+    </div>
+    <script type="module" src="/src/debug.ts"></script>
+  </body>
+</html>

@@ -44,6 +44,20 @@ export interface RefinedObservation {
   centerX: number;
 }
 
+/** Description d'une zone haute définition (page de debug) */
+export interface HdZoneDebugInfo {
+  lineY: number;
+  valid: boolean;
+  /** Rectangle lu dans l'image pleine résolution (pixels natifs) */
+  crop: { x: number; y: number; w: number; h: number };
+  /** Taille de la région après réduction par le navigateur */
+  out: { w: number; h: number };
+  cells: { nx: number; ny: number; resM: number };
+  lastSampleT: number | null;
+  /** Pistes fines (positions du centre de la pierre, en mètres sur la glace) */
+  tracks: RefinedObservation[][];
+}
+
 interface ZoneSample {
   t: number;
   rgb: Uint8Array;
@@ -164,6 +178,18 @@ class LineZone {
   reset(): void {
     this.samples = [];
     this.tracks = [];
+  }
+
+  debugInfo(): HdZoneDebugInfo {
+    return {
+      lineY: this.lineY,
+      valid: this.valid,
+      crop: { x: this.cropX, y: this.cropY, w: this.cropW, h: this.cropH },
+      out: { w: this.outW, h: this.outH },
+      cells: { nx: this.nx, ny: this.ny, resM: this.res },
+      lastSampleT: this.samples.length > 0 ? this.samples[this.samples.length - 1].t : null,
+      tracks: this.tracks.map((tr) => tr.map((o) => ({ ...o }))),
+    };
   }
 
   /** Lit la zone dans l'image pleine résolution et la conserve dans l'historique court. */
@@ -489,6 +515,10 @@ export class HdLineRefiner {
 
   reset(): void {
     for (const z of this.zones) z.reset();
+  }
+
+  debugZones(): HdZoneDebugInfo[] {
+    return this.zones.map((z) => z.debugInfo());
   }
 
   private zone(lineY: number): LineZone | null {
